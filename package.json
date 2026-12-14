@@ -1,0 +1,61 @@
+{
+  "name": "ultrathink-decision-desk",
+  "version": "1.0.0",
+  "description": "Zero-config MCP bridge, CLI & SDK for Ultrathink Agent Decision Desk (SEC XBRL/Form 4, Polymarket CLOB/Kalshi arb, Solana/Base rug shield, EU KYB, web-to-markdown, x402 Base/Solana USDC)",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  },
+  "bin": {
+    "ultrathink-decision-desk": "bin/cli.mjs",
+    "ultrathink-desk": "bin/cli.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "index.mjs",
+    "index.d.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/client.test.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "x402",
+    "ai-agents",
+    "sec-edgar",
+    "insider-trading",
+    "polymarket",
+    "kalshi",
+    "solana",
+    "base",
+    "usdc",
+    "defi",
+    "kyb",
+    "eu-compliance",
+    "claude-desktop",
+    "cursor",
+    "ultrathink"
+  ],
+  "author": "Ultrathink Labs <ijgc1020pr@gmail.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ijgc1020/ultrathink-api-gateway.git"
+  },
+  "homepage": "https://api.eurocompliancestudio.com/benchmarks",
+  "bugs": {
+    "url": "https://github.com/ijgc1020/ultrathink-api-gateway/issues"
+  }
+}
