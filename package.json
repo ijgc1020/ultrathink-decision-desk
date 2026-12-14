@@ -52,10 +52,10 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/ijgc1020/ultrathink-api-gateway.git"
+    "url": "git+https://github.com/ijgc1020/ultrathink-decision-desk.git"
   },
   "homepage": "https://api.eurocompliancestudio.com/benchmarks",
   "bugs": {
-    "url": "https://github.com/ijgc1020/ultrathink-api-gateway/issues"
+    "url": "https://github.com/ijgc1020/ultrathink-decision-desk/issues"
   }
 }
