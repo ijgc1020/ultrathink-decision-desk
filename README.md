@@ -17,22 +17,22 @@ Give Claude Desktop, Cursor, Windsurf, Cline, or your own autonomous AI agents l
 
 ```bash
 # SEC XBRL fundamentals + Form 4 insider buying/selling (Free: NVDA, AAPL, MSFT, GOOGL, TSLA)
-npx -y ultrathink-decision-desk equity NVDA
+npx -y github:ijgc1020/ultrathink-decision-desk equity NVDA
 
 # Live Polymarket CLOB orderbook depth + 5-tier slippage + Kalshi arb (Free: bitcoin, eth, fed, ai)
-npx -y ultrathink-decision-desk prediction bitcoin
+npx -y github:ijgc1020/ultrathink-decision-desk prediction bitcoin
 
 # Solana / Base rugpull & honeypot screening (Free: SOL, Solana USDC, Base USDC, Base WETH)
-npx -y ultrathink-decision-desk token So11111111111111111111111111111111111111112 solana
+npx -y github:ijgc1020/ultrathink-decision-desk token So11111111111111111111111111111111111111112 solana
 
 # EU/US company KYB & sanctions screening (Free: Mistral, SAP, Spotify)
-npx -y ultrathink-decision-desk compliance Mistral FR
+npx -y github:ijgc1020/ultrathink-decision-desk compliance Mistral FR
 
 # Run live COLD vs WARM Cloudflare Edge latency benchmark
-npx -y ultrathink-decision-desk bench
+npx -y github:ijgc1020/ultrathink-decision-desk bench
 
 # List all 41 live MCP tools
-npx -y ultrathink-decision-desk tools
+npx -y github:ijgc1020/ultrathink-decision-desk tools
 ```
 
 ---
@@ -46,7 +46,7 @@ Add to `claude_desktop_config.json` or `.cursor/mcp.json`:
   "mcpServers": {
     "ultrathink-decision-desk": {
       "command": "npx",
-      "args": ["-y", "ultrathink-decision-desk"]
+      "args": ["-y", "github:ijgc1020/ultrathink-decision-desk"]
     }
   }
 }
