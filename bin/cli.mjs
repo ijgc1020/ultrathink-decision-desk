@@ -32,7 +32,7 @@ function parseCompanyArgs(values) {
 
 function printHelp() {
   console.log(`
-Ultrathink Agent Decision Desk CLI & MCP Bridge (v1.1.0)
+Ultrathink Agent Decision Desk CLI & MCP Bridge (v1.1.1)
 Edge Gateway: https://api.eurocompliancestudio.com
 
 USAGE:

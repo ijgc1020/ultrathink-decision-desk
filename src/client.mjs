@@ -48,7 +48,37 @@ function vatQuery(options, country) {
       (issuingCountry === 'DE' && !/^\d{9}$/.test(digits))) {
     throw new TypeError('Supply a VAT number and matching VIES country code.');
   }
-  return { vat_country: issuingCountry, vat_number: digits };
+  // The gateway also normalizes prefixes. Keep the full value if the remaining
+  // characters could be mistaken for another issuer (e.g. FR + DE + 9 digits).
+  const needsPrefix = prefixed && VIES_COUNTRIES.has(vatCode(digits.slice(0, 2)));
+  return { vat_country: issuingCountry, vat_number: needsPrefix ? normalized : digits };
+}
+
+const SINGLE_RESULT_PATHS = new Set([
+  'company-compliance-dd', 'equity-dd', 'prediction-edge', 'token-verdict', 'web-extract',
+]);
+
+function validRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).length > 0 && value.ok !== false && value.success !== false &&
+    !value.error && !value.__httpError &&
+    (!value.errors || (Array.isArray(value.errors) && value.errors.length === 0));
+}
+
+function validateSuccess(path, response, body) {
+  if (response.status !== 200 || response.headers.get('content-range') ||
+      !validRecord(body)) {
+    throw new Error('Gateway returned an invalid or incomplete success response.');
+  }
+  // Demo and paid responses use direct objects. Some integrations wrap them in
+  // data arrays. A collection may be empty, but it cannot stand in for a dossier.
+  if (Object.hasOwn(body, 'data')) {
+    const single = SINGLE_RESULT_PATHS.has(path.split('/').pop());
+    if (!Array.isArray(body.data) || (single && body.data.length !== 1) ||
+        !body.data.every(validRecord)) {
+      throw new Error('Gateway returned an invalid or incomplete data envelope.');
+    }
+  }
 }
 
 export class UltrathinkClient {
@@ -57,7 +87,7 @@ export class UltrathinkClient {
     this.baseUrl = (options.baseUrl || env.ULTRATHINK_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, '');
     this.apiKey = options.apiKey ?? env.ULTRATHINK_API_KEY ?? '';
     this.paymentSignature = options.paymentSignature ?? env.X402_PAYMENT_SIGNATURE ?? '';
-    this.userAgent = options.userAgent || 'ultrathink-decision-desk/1.1.0';
+    this.userAgent = options.userAgent || 'ultrathink-decision-desk/1.1.1';
     this.fetchImpl = options.fetch || globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? 25000;
     if (!Number.isInteger(this.timeoutMs) || this.timeoutMs <= 0 || this.timeoutMs > 2147483647) {
@@ -96,6 +126,7 @@ export class UltrathinkClient {
         if (res.ok) throw new Error('Gateway returned a non-JSON success response.');
         body = { raw: text };
       }
+      if (res.ok) validateSuccess(path, res, body);
       return {
         ok: res.ok,
         status: res.status,
@@ -179,12 +210,14 @@ export class UltrathinkClient {
       });
       const text = await res.text();
       if (!res.ok) throw new Error('MCP request failed with HTTP ' + res.status + '.');
+      if (res.status === 206 || res.headers.get('content-range')) throw new Error('MCP response was incomplete.');
       if (!text.trim() && payload?.id === undefined) return null;
       let message;
       try { message = JSON.parse(text); }
       catch { throw new Error('MCP gateway returned an empty or invalid JSON response.'); }
       if (!message || message.jsonrpc !== '2.0' || (payload.id !== undefined && message.id !== payload.id) ||
-          !('result' in message || 'error' in message)) {
+          Object.hasOwn(message, 'result') === Object.hasOwn(message, 'error') ||
+          ('error' in message && (!Number.isInteger(message.error?.code) || typeof message.error?.message !== 'string'))) {
         throw new Error('MCP gateway returned an invalid or mismatched response.');
       }
       return message;
@@ -195,7 +228,10 @@ export class UltrathinkClient {
 
   async listTools() {
     const resp = await this.mcpRequest({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
-    if (!Array.isArray(resp?.result?.tools)) throw new Error('MCP tool discovery failed.');
+    if (!Array.isArray(resp?.result?.tools) ||
+        resp.result.tools.some(tool => typeof tool?.name !== 'string' || !tool.name.trim())) {
+      throw new Error('MCP tool discovery failed.');
+    }
     return resp.result.tools;
   }
 

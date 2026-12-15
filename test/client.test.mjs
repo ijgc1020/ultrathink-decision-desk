@@ -161,3 +161,73 @@ test('bridge responds to malformed frames and continues to process valid pings',
   await closed;
   assert.deepEqual(frames.map(f => f.error?.code ?? f.id), [-32700, -32600, 42]);
 });
+
+function fixture(response) {
+  return new UltrathinkClient({ apiKey: '', paymentSignature: '', fetch: async () => response });
+}
+
+test('successful HTTP status cannot mask missing, partial or errored decision results', async () => {
+  for (const payload of [
+    null, false, 'offline', [], {}, { ok: false }, { success: false }, { error: 'source failure' },
+    { errors: { reason: 'timeout' } }, { errors: ['source failure'] }, { data: [] }, { data: null },
+    { data: [null] }, { data: [{ error: 'offline' }] }, { data: [{ verdict: 'CLEAR' }, { verdict: 'REVIEW' }] },
+  ]) {
+    await assert.rejects(fixture(Response.json(payload)).companyComplianceDD('Mistral'), /Gateway returned/);
+  }
+  for (const init of [{ status: 206 }, { headers: { 'content-range': 'bytes 0-10/96' } }]) {
+    await assert.rejects(fixture(Response.json({ verdict: 'CLEAR' }, init)).companyComplianceDD('Mistral'), /incomplete/);
+  }
+});
+
+test('preserves business-level review signals, empty collections and ordinary HTTP errors', async () => {
+  const review = { verdict: 'REVIEW', partial: true, results: [], errors: [] };
+  for (const payload of [review, { data: [review] }]) {
+    const result = await fixture(Response.json(payload)).companyComplianceDD('Mistral');
+    assert.deepEqual(result.data, review);
+    assert.deepEqual(result.raw, payload);
+  }
+  const empty = { count: 0, data: [] };
+  const insiders = await fixture(Response.json(empty)).insiderTrades('NVDA');
+  assert.equal(insiders.ok, true);
+  assert.deepEqual(insiders.raw, empty);
+  const payment = { error: 'Payment required', accepts: [] };
+  const res = await fixture(Response.json(payment, { status: 402 })).equityDD('AMD');
+  assert.equal(res.ok, false);
+  assert.equal(res.status, 402);
+  assert.deepEqual(res.raw, payment);
+});
+
+test('only one issuer prefix is stripped across the SDK and gateway', async () => {
+  const client = new UltrathinkClient({
+    apiKey: '', paymentSignature: '',
+    fetch: async url => Response.json({ url }),
+  });
+  for (const core of ['DE123456789', 'FR123456789', 'GR123456789', '00123456789']) {
+    const res = await client.companyComplianceDD('', { vatNumber: 'FR ' + core });
+    const params = new URL(res.data.url).searchParams;
+    assert.equal(params.get('vat_country'), 'FR');
+    assert.equal(params.get('vat_number'), core.startsWith('00') ? core : 'FR' + core);
+  }
+});
+
+test('MCP rejects ambiguous JSON-RPC frames, incomplete transport and malformed discovery entries', async () => {
+  const id = 1;
+  const jsonrpc = '2.0';
+  const result = { tools: [] };
+  const error = { code: -32602, message: 'Bad request' };
+  for (const response of [
+    Response.json({ jsonrpc, id, result, error }),
+    Response.json({ jsonrpc, id, result, error: null }),
+    Response.json({ jsonrpc, id, result }, { status: 206 }),
+    Response.json({ jsonrpc, id, result: { tools: [null] } }),
+    Response.json({ jsonrpc, id, result: { tools: [{ name: ' ' }] } }),
+  ]) await assert.rejects(fixture(response).listTools(), /MCP/);
+  const request = { jsonrpc, id, method: 'tools/list' };
+  await assert.rejects(fixture(Response.json({ jsonrpc, id, error: null })).mcpRequest(request), /MCP/);
+  const rpcError = await fixture(Response.json({ jsonrpc, id, error })).mcpRequest(request);
+  assert.deepEqual(rpcError.error, error);
+  assert.deepEqual(await fixture(Response.json({ jsonrpc, id, result })).listTools(), []);
+  assert.equal(await fixture(new Response(null, { status: 202 })).mcpRequest({
+    jsonrpc, method: 'notifications/initialized',
+  }), null);
+});
