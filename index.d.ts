@@ -87,6 +87,9 @@ export interface ResultReceipt {
 }
 /** Checks the result checksum. No network requests or payment verification. */
 export declare function verifyResult(record: unknown): Promise<ResultReceipt>;
+/** Offline SEC export from JSON text, a raw stamped record or a successful Desk response.
+ * Check the coverage column. A partial result without rows cannot be exported. */
+export declare function exportTradesCsv(saved: unknown): Promise<string>;
 export interface PriceQuote {
   request: QuoteRequest;
   product: QuoteProduct;

@@ -11,9 +11,36 @@ npx -y github:ijgc1020/ultrathink-decision-desk equity NVDA --free --json | npx 
 npx -y github:ijgc1020/ultrathink-decision-desk quote insider-trades NVDA --form-type 4 --transaction-type P --limit 5 --json
 ```
 
-Once the CLI is installed, `verify` works offline. Pipe a gateway result or the successful Desk JSON response to stdin in UTF-8, up to 8 MiB. The command checks the SHA-256 checksum of the original compact JSON, preserving key order. Whitespace outside strings may change. Reordering keys or changing a value invalidates the checksum. The result includes the observation time and a partial coverage flag. Verify the origin and review source coverage separately. Anyone able to replace the record can recompute its checksum. A matching digest cannot prove origin, freshness, accuracy or settlement.
+Once the CLI is installed, `verify` and `trades-csv` work offline. Pipe one gateway result or one successful Desk JSON response to stdin in UTF-8, up to 8 MiB. Both commands reject duplicate JSON keys and check SHA-256 over the compact record in its original key order. Whitespace outside strings may change. Keep the original file and avoid sorting its keys. Anyone able to replace the record can recompute its checksum. A matching digest cannot prove origin, freshness, accuracy or settlement.
 
-The SDK checks stamped HTTP results automatically. It compares the route and, where available, the requested issuer or token chain and address. The optional `response.receipt` contains the result of that check. Unstamped responses from legacy adapters have no receipt. To check the original record later, use `await verifyResult(response.raw)`. A failed result check raises `RESULT_INVALID`. If a payment authorization was sent, delivery failure raises `SETTLEMENT_UNKNOWN`. Check the transaction before retrying.
+The SDK checks stamped HTTP results automatically. It compares the route and, where available, the requested issuer or token chain and address. The optional `response.receipt` contains the result of that check. Unstamped responses from legacy adapters have no receipt. To check the original record later, use `await verifyResult(response.data)`. A failed result check raises `RESULT_INVALID`. If a payment authorization was sent, delivery failure raises `SETTLEMENT_UNKNOWN`. Check the transaction before retrying.
+
+## Export SEC transactions with filing links
+
+With the CLI installed, save one free example and convert it locally. These commands use a shell with input redirection.
+
+```sh
+ultrathink-decision-desk equity NVDA --free --json > nvda.json
+ultrathink-decision-desk trades-csv < nvda.json > nvda.csv
+```
+
+Use the same command for a saved `equity-dd` or `insider-trades` result. Only the first command contacts the gateway. The converter writes UTF-8 CSV with CRLF line endings to stdout and sends warnings to stderr. Keep `--json` on the lookup only. Check the exit status before importing.
+
+The SDK accepts the original JSON text, a parsed gateway record or a successful Desk response. Pass the original text to detect duplicate keys before a JSON parser discards them.
+
+```js
+import { readFile, writeFile } from 'node:fs/promises';
+import { exportTradesCsv } from 'ultrathink-decision-desk';
+
+const saved = await readFile('nvda.json', 'utf8');
+const csv = await exportTradesCsv(saved);
+await writeFile('nvda.csv', csv);
+```
+
+- Each returned transaction keeps its filing URL, accession, reported ticker, observation time and checksum. Import `issuer_cik` as text to preserve leading zeros. Missing values are blank. A reported zero stays zero. Older records may omit the form, filing row, security title or acquisition/disposition code.
+- `coverage` describes the selected filings. Check `filings_unavailable` on partial rows. A complete selection with no matching transactions produces a header only. A partial selection with no rows fails because there is no row to carry the warning. Invalid SEC rows or filing links raise `SEC_TABLE_INVALID`.
+- One filing can contain several rows. A transaction filter can narrow the exported rows while the summary still covers all parsed transactions. Summing rounded row values can also differ by a cent from a total rounded once.
+- For spreadsheet imports, the converter replaces embedded line breaks and control characters with spaces and prefixes formula-like text with an apostrophe. Use the original JSON for the exact text and checksum.
 
 ## Try the public examples
 

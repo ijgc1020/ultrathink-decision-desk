@@ -1,4 +1,5 @@
 import { checkResponse } from './receipt.mjs';
+import { parseResultJson } from './result-json.mjs';
 import { paymentResult, readQuote, unknownPayment } from './payment.mjs';
 import { listActors } from './actors.mjs';
 
@@ -174,7 +175,7 @@ export class UltrathinkClient {
       apiKey: { writable: true, value: options.apiKey ?? env.ULTRATHINK_API_KEY ?? '' },
       paymentSignature: { writable: true, value: options.paymentSignature ?? env.X402_PAYMENT_SIGNATURE ?? '' },
     });
-    this.userAgent = options.userAgent || 'ultrathink-decision-desk/1.4.0';
+    this.userAgent = options.userAgent || 'ultrathink-decision-desk/1.5.0';
     this.fetchImpl = options.fetch || globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? 25000;
     if (!Number.isInteger(this.timeoutMs) || this.timeoutMs <= 0 || this.timeoutMs > 2147483647) {
@@ -224,8 +225,9 @@ export class UltrathinkClient {
       const latencyMs = Math.round(performance.now() - t0);
       let body;
       try {
-        body = JSON.parse(text);
-      } catch {
+        body = res.ok ? parseResultJson(text) : JSON.parse(text);
+      } catch (err) {
+        if (err?.code === 'RESULT_INVALID') throw err;
         if (res.ok) throw new Error('Gateway returned a non-JSON success response.');
         body = { raw: text };
       }

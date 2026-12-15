@@ -28,8 +28,9 @@ export async function verifyResult(record) {
     // The Worker hashes compact JSON in insertion order, before adding this one key.
     const {receipt_sha256: sha256, ...payload} = record;
     if (createHash('sha256').update(JSON.stringify(payload)).digest('hex') !== sha256) invalid();
+    const partial = record.partial === true || record.cluster_summary?.filings_unavailable > 0;
     return { status: 'verified', sha256, feedbackCode: 'ut-' + sha256.slice(0, 12),
-      engine: record.engine, timestampUtc: record.timestamp_utc, partial: record.partial === true };
+      engine: record.engine, timestampUtc: record.timestamp_utc, partial };
   } catch { invalid(); }
 }
 

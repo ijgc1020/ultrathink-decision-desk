@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { verifyResult } from '../src/receipt.mjs';
+import { readSavedResult, tradesTable } from '../src/saved-result.mjs';
 import { UltrathinkClient } from '../src/client.mjs';
 import { startMcpStdioBridge } from '../src/mcp-bridge.mjs';
 
@@ -23,7 +23,7 @@ function parseSecArgs(values) {
   return options;
 }
 
-async function verifyStdin() {
+async function readStdin() {
   const bad = () => { throw Object.assign(new Error('Supply one original gateway result or successful Desk JSON response on stdin.'), {code:'RESULT_INVALID'}); };
   if (cleanArgs.length !== 1 || process.stdin.isTTY) bad();
   const parts = [];
@@ -33,18 +33,9 @@ async function verifyStdin() {
     if (total > 8 * 1024 * 1024) bad();
     parts.push(chunk);
   }
-  let record;
   try {
-    record = JSON.parse(new TextDecoder('utf-8', {fatal:true}).decode(Buffer.concat(parts)));
+    return new TextDecoder('utf-8', {fatal:true}).decode(Buffer.concat(parts));
   } catch { bad(); }
-  if (record && Object.hasOwn(record, 'raw')) {
-    if (record.ok !== true || record.status !== 200 || JSON.stringify(record.raw) !== JSON.stringify(record.data)) bad();
-    const receipt = await verifyResult(record.raw);
-    if ((record.feedbackCode !== undefined && record.feedbackCode !== receipt.feedbackCode) ||
-        (record.receipt !== undefined && Object.keys(receipt).some(k => receipt[k] !== record.receipt?.[k]))) bad();
-    return receipt;
-  }
-  return verifyResult(record);
 }
 
 function parseCompanyArgs(values) {
@@ -71,14 +62,15 @@ function parseCompanyArgs(values) {
 
 function printHelp() {
   console.log(`
-Ultrathink Agent Decision Desk CLI & MCP Bridge (v1.3.0)
+Ultrathink Agent Decision Desk CLI & MCP Bridge
 Edge Gateway: https://api.eurocompliancestudio.com
 
 USAGE:
   ultrathink-decision-desk                  Start stdio MCP bridge (41 tools for Claude/Cursor/Windsurf)
   ultrathink-decision-desk mcp              Start stdio MCP bridge explicitly
   ultrathink-decision-desk actors [words]   Search Apify listings locally for free. Starts no runs.
-  ultrathink-decision-desk verify          Check a saved result's checksum offline via stdin
+  ultrathink-decision-desk verify           Check a saved result's checksum offline via stdin
+  ultrathink-decision-desk trades-csv       Read SEC result JSON from stdin and write CSV offline
   ultrathink-decision-desk quote insider-trades NVDA --json   Check USDC offers without credentials
   Quote products: insider-trades, equity-dd, prediction-edge, token-verdict, company-compliance-dd, web-extract
   ultrathink-decision-desk insider-trades <TICKER>  Full SEC filings route
@@ -169,8 +161,16 @@ if (!cmd || cmd === 'mcp') {
   };
 
   async function run() {
+    if (cmd === 'trades-csv') {
+      if (asJson) throw new Error('trades-csv writes CSV only. Remove --json from this command.');
+      const table = await tradesTable(await readStdin());
+      if (table.partial) console.error('Warning: partial filing coverage. Some filings were unavailable.');
+      if (!table.rows) console.error('No transactions returned for this selection. Wrote the CSV header only.');
+      process.stdout.write(table.csv);
+      return;
+    }
     if (cmd === 'verify') {
-      const proof = await verifyStdin();
+      const {receipt:proof} = await readSavedResult(await readStdin());
       if (asJson) console.log(JSON.stringify(proof, null, 2));
       else console.log('Checksum verified for ' + proof.engine + ' at ' + proof.timestampUtc +
         (proof.partial ? ' (partial)' : '') + '. This does not confirm payment or source accuracy.');
@@ -271,7 +271,7 @@ if (!cmd || cmd === 'mcp') {
   try {
     await run();
   } catch (err) {
-    if (asJson) console.log(JSON.stringify({ ok: false, code: err?.code || 'REQUEST_FAILED', error: err.message }));
+    if (asJson && cmd !== 'trades-csv') console.log(JSON.stringify({ ok: false, code: err?.code || 'REQUEST_FAILED', error: err.message }));
     else console.error('Error: ' + err.message);
     process.exitCode = 1;
   }

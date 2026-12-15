@@ -1,6 +1,6 @@
 {
   "name": "ultrathink-decision-desk",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Zero-config MCP bridge, CLI & SDK for Ultrathink Agent Decision Desk (SEC XBRL/Form 4, Polymarket and Kalshi quotes, token risk indicators, registry and VAT checks, web-to-markdown, x402 Base/Solana USDC)",
   "type": "module",
   "main": "./index.mjs",
@@ -27,7 +27,7 @@
     "node": ">=18.0.0"
   },
   "scripts": {
-    "test": "node --test test/client.test.mjs test/payment.test.mjs test/actors.test.mjs test/receipt.test.mjs"
+    "test": "node --test test/client.test.mjs test/payment.test.mjs test/actors.test.mjs test/receipt.test.mjs test/trades-csv.test.mjs"
   },
   "keywords": [
     "mcp",
