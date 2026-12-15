@@ -81,3 +81,83 @@ test('startMcpStdioBridge forwards JSON-RPC requests and ignores notifications',
   assert.equal(lines[1].id, 8);
   assert.equal(lines[1].result.tools[0].name, 'equity_due_diligence');
 });
+
+test('VAT on a demo company always selects the full route and includes the issuing country', async () => {
+  const client = new UltrathinkClient({
+    apiKey: '', paymentSignature: '',
+    fetch: async url => Response.json({ url }),
+  });
+  for (const options of [
+    { country: 'DE', vat: 'DE123456789' },
+    { vatCountry: 'de', vatNumber: '123456789' },
+    { vat: 'DE 123 456 789' },
+    { country: 'de', vatNumber: '123456789' },
+  ]) {
+    const r = await client.companyComplianceDD('Mistral', options);
+    const u = new URL(r.data.url);
+    assert.equal(u.pathname, '/v1/x402/company-compliance-dd');
+    assert.equal(u.searchParams.get('vat_country'), 'DE');
+    assert.equal(u.searchParams.get('vat_number'), '123456789');
+  }
+  const { execute, tools } = createOpenAITools(client);
+  const schema = tools.find(t => t.function.name === 'company_compliance_dd').function.parameters;
+  assert.ok(schema.properties.vat_number && schema.properties.vat_country);
+  const r = await execute('company_compliance_dd', { company: 'Sample', vat_country: 'GR', vat_number: '123456789' });
+  assert.equal(new URL(r.data.url).searchParams.get('vat_country'), 'EL');
+});
+
+test('missing or contradictory VAT details cannot fall back to a name search', async () => {
+  let sent = 0;
+  const client = new UltrathinkClient({ apiKey: '', paymentSignature: '', fetch: async () => { sent++; return Response.json({}); } });
+  for (const options of [
+    { vat: '123456789' }, { vat: 'DE123456789', vatCountry: 'FR' }, { vatCountry: 'DE' },
+    { vat: '' }, { vatNumber: 123456789, country: 'DE' }, { vatNumber: 'DE123456789', vat: 'DE123456780' },
+  ]) await assert.rejects(client.companyComplianceDD('Mistral', options), TypeError);
+  assert.equal(sent, 0);
+});
+
+test('company demo routing uses exact gateway queries and permitted optional website hosts', async () => {
+  const client = new UltrathinkClient({ apiKey: '', paymentSignature: '', fetch: async url => Response.json({ url }) });
+  for (const [q, domain, route] of [
+    ['Mistral', 'https://mistral.ai', 'demo'],
+    ['Mistral', 'https://example.com', 'demo'],
+    ['Mistral', 'https://shop.example', 'x402'],
+    ['Mistral!', '', 'x402'],
+  ]) {
+    const result = await client.companyComplianceDD(q, { domain });
+    assert.equal(new URL(result.data.url).pathname, `/v1/${route}/company-compliance-dd`);
+  }
+});
+
+test('tool descriptions reflect available data and market lookup is singular', async () => {
+  const client = new UltrathinkClient({ apiKey: '', paymentSignature: '', fetch: async url => Response.json({ url }) });
+  const { tools, execute } = createOpenAITools(client);
+  const market = tools.find(t => t.function.name === 'prediction_market_edge');
+  assert.equal(market.function.parameters.properties.limit, undefined);
+  assert.doesNotMatch(JSON.stringify(tools), /sanctions|OpenCorporates|net arb|guaranteed|executable/i);
+  const result = await execute('prediction_market_edge', { query: 'ai' });
+  assert.equal(new URL(result.data.url).searchParams.has('limit'), false);
+});
+
+test('MCP discovery rejects error responses and broken JSON instead of reporting zero tools', async () => {
+  for (const response of [
+    new Response('Error', { status: 503 }), new Response(''), new Response('not JSON'),
+    Response.json({ jsonrpc: '2.0', id: 1, error: { code: -32600 } }),
+    Response.json({ jsonrpc: '2.0', id: 2, result: { tools: [] } }),
+  ]) {
+    const client = new UltrathinkClient({ apiKey: '', paymentSignature: '', fetch: async () => response });
+    await assert.rejects(client.listTools(), /MCP/);
+  }
+});
+
+test('bridge responds to malformed frames and continues to process valid pings', async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const frames = [];
+  output.on('data', line => frames.push(JSON.parse(line.toString())));
+  const rl = startMcpStdioBridge({ input, output, apiKey: '', paymentSignature: '' });
+  const closed = new Promise(resolve => rl.once('close', resolve));
+  input.end('{\nnull\n{"jsonrpc":"2.0","id":42,"method":"ping"}\n');
+  await closed;
+  assert.deepEqual(frames.map(f => f.error?.code ?? f.id), [-32700, -32600, 42]);
+});

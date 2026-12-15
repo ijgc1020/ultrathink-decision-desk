@@ -1,7 +1,7 @@
 {
   "name": "ultrathink-decision-desk",
-  "version": "1.0.0",
-  "description": "Zero-config MCP bridge, CLI & SDK for Ultrathink Agent Decision Desk (SEC XBRL/Form 4, Polymarket CLOB/Kalshi arb, Solana/Base rug shield, EU KYB, web-to-markdown, x402 Base/Solana USDC)",
+  "version": "1.1.0",
+  "description": "Zero-config MCP bridge, CLI & SDK for Ultrathink Agent Decision Desk (SEC XBRL/Form 4, Polymarket and Kalshi quotes, token risk indicators, registry and VAT checks, web-to-markdown, x402 Base/Solana USDC)",
   "type": "module",
   "main": "./index.mjs",
   "types": "./index.d.ts",

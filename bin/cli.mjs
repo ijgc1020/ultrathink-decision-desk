@@ -4,40 +4,67 @@ import { startMcpStdioBridge } from '../src/mcp-bridge.mjs';
 
 const args = process.argv.slice(2);
 const asJson = args.includes('--json');
-const cleanArgs = args.filter((a) => a !== '--json');
+const free = args.includes('--free');
+const cleanArgs = args.filter((a) => a !== '--json' && a !== '--free');
 const cmd = (cleanArgs[0] || '').toLowerCase();
+
+function parseCompanyArgs(values) {
+  const positional = [];
+  const options = {};
+  for (let i = 0; i < values.length; i++) {
+    const arg = values[i];
+    if (arg === '--vat' || arg === '--vat-country') {
+      const field = arg === '--vat' ? 'vatNumber' : 'vatCountry';
+      if (field in options || !values[i + 1]?.trim() || values[i + 1].startsWith('--')) {
+        throw new Error('Provide one value for ' + arg + '.');
+      }
+      options[field] = values[++i];
+    } else if (arg.startsWith('-') || positional.length >= 2) {
+      throw new Error('Use compliance "Company" [country] [--vat NUMBER] [--vat-country CC].');
+    } else {
+      positional.push(arg);
+    }
+  }
+  if (options.vatCountry && !options.vatNumber) throw new Error('--vat-country requires --vat.');
+  const company = positional[0] || (options.vatNumber ? '' : 'Mistral');
+  return { company, options: { ...options, country: positional[1] } };
+}
 
 function printHelp() {
   console.log(`
-Ultrathink Agent Decision Desk CLI & MCP Bridge (v1.0.0)
+Ultrathink Agent Decision Desk CLI & MCP Bridge (v1.1.0)
 Edge Gateway: https://api.eurocompliancestudio.com
 
 USAGE:
   ultrathink-decision-desk                  Start stdio MCP bridge (41 tools for Claude/Cursor/Windsurf)
   ultrathink-decision-desk mcp              Start stdio MCP bridge explicitly
   ultrathink-decision-desk equity <TICKER>  SEC XBRL fundamentals + Form 4 insiders (Free: NVDA AAPL MSFT GOOGL TSLA)
-  ultrathink-decision-desk prediction <Q>   Polymarket CLOB depth + 5-tier slippage + Kalshi arb (Free: bitcoin eth fed ai)
-  ultrathink-decision-desk token <ADDR> [chain]  Solana/Base/EVM rug & honeypot shield (Free: SOL, USDC, WETH)
-  ultrathink-decision-desk compliance <CO> [CC]  EU/US KYB, sanctions, VIES VAT, GLEIF LEI (Free: Mistral SAP Spotify)
+  ultrathink-decision-desk prediction <Q>   Polymarket CLOB depth + 5-tier slippage + indicative Kalshi comparison (Free: bitcoin eth fed ai)
+  ultrathink-decision-desk token <ADDR> [chain]  Token risk indicators (Free: SOL, USDC, WETH)
+  ultrathink-decision-desk compliance <CO> [CC]  Registry search (free sample: Mistral FR)
+  ultrathink-decision-desk compliance --vat NUMBER --vat-country CC  VIES lookup on full route
   ultrathink-decision-desk web <URL>        Clean HTML-to-Markdown + OG + H1-H3 + tokens (Free: eurocompliancestudio.com)
   ultrathink-decision-desk tools            List all 41 live MCP tools on the edge gateway
-  ultrathink-decision-desk bench            Run live COLD vs WARM Cloudflare Edge latency benchmark
+  ultrathink-decision-desk bench            Measure 3 requests per public demo with observed cache status
 
 FLAGS & ENV:
-  --json                                    Print raw JSON response
-  ULTRATHINK_API_KEY                        Optional API key for full universe access
+  --json                                    Print the structured response as JSON
+  --free                                    Ignore configured API and payment headers
+  ULTRATHINK_API_KEY                        Optional gateway API key
   X402_PAYMENT_SIGNATURE                    Optional x402 v2 Base/Solana USDC payment signature
   ULTRATHINK_BASE_URL                       Override gateway URL (default https://api.eurocompliancestudio.com)
 `.trim());
 }
 
+const options = free || cmd === 'bench' ? { apiKey: '', paymentSignature: '' } : {};
 if (!cmd || cmd === 'mcp') {
-  startMcpStdioBridge();
+  startMcpStdioBridge(options);
 } else if (cmd === '--help' || cmd === '-h' || cmd === 'help') {
   printHelp();
 } else {
-  const client = new UltrathinkClient();
+  const client = new UltrathinkClient(options);
   const render = (res, label) => {
+    if (!res.ok) process.exitCode = 1;
     if (asJson) {
       console.log(JSON.stringify(res, null, 2));
       return;
@@ -66,9 +93,8 @@ if (!cmd || cmd === 'mcp') {
       const chain = cleanArgs[2] || '';
       render(await client.tokenVerdict(addr, chain), `token-verdict ${addr.slice(0, 10)}...`);
     } else if (cmd === 'compliance') {
-      const company = cleanArgs[1] || 'Mistral';
-      const country = cleanArgs[2] || '';
-      render(await client.companyComplianceDD(company, { country }), `company-compliance-dd ${company}`);
+      const { company, options: companyOptions } = parseCompanyArgs(cleanArgs.slice(1));
+      render(await client.companyComplianceDD(company, companyOptions), `company-compliance-dd ${company}`);
     } else if (cmd === 'web') {
       const url = cleanArgs[1] || 'https://eurocompliancestudio.com';
       render(await client.webExtract(url), `web-extract ${url}`);
@@ -85,7 +111,7 @@ if (!cmd || cmd === 'mcp') {
     } else if (cmd === 'bench') {
       const probes = [
         ['equity-dd (NVDA)', () => client.equityDD('NVDA')],
-        ['prediction-edge (bitcoin)', () => client.predictionEdge('bitcoin', { limit: 3 })],
+        ['prediction-edge (bitcoin)', () => client.predictionEdge('bitcoin')],
         ['token-verdict (SOL)', () => client.tokenVerdict('So11111111111111111111111111111111111111112', 'solana')],
         ['company-compliance (Mistral)', () => client.companyComplianceDD('Mistral', { country: 'FR' })],
         ['web-extract (homepage)', () => client.webExtract('https://eurocompliancestudio.com')],
@@ -95,9 +121,13 @@ if (!cmd || cmd === 'mcp') {
         const r1 = await fn();
         const r2 = await fn();
         const r3 = await fn();
+        const samples = [r1, r2, r3];
+        if (samples.some(r => !r.ok)) process.exitCode = 1;
         rows.push({
           endpoint: name,
           status: r3.status,
+          statuses: samples.map(r => r.status).join(' -> '),
+          median_ms: samples.map(r => r.latencyMs).sort((a, b) => a - b)[1],
           run1_ms: r1.latencyMs,
           run2_ms: r2.latencyMs,
           run3_ms: r3.latencyMs,

@@ -1,7 +1,7 @@
 export const DEFAULT_BASE_URL = 'https://api.eurocompliancestudio.com';
 
 export const DEMO_ALLOWLISTS = Object.freeze({
-  tickers: new Set(['NVDA', 'AAPL', 'MSFT', 'GOOGL', 'TSLA']),
+  tickers: new Set(['NVDA', 'AAPL', 'MSFT', 'GOOGL', 'TSLA', '0001045810', '0000320193', '0000789019', '0001652044', '0001318605']),
   predictionQueries: new Set(['bitcoin', 'btc', 'ethereum', 'eth', 'fed', 'ai']),
   tokenAddresses: new Set([
     'so11111111111111111111111111111111111111112',
@@ -13,25 +13,56 @@ export const DEMO_ALLOWLISTS = Object.freeze({
   webHosts: new Set(['eurocompliancestudio.com', 'www.eurocompliancestudio.com', 'example.com', 'www.example.com']),
 });
 
-function isDemoWebUrl(rawUrl) {
+function isDemoWebUrl(rawUrl, company = false) {
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
     if (u.username || u.password || u.port) return false;
-    return DEMO_ALLOWLISTS.webHosts.has(u.hostname.toLowerCase());
+    return DEMO_ALLOWLISTS.webHosts.has(u.hostname.toLowerCase()) || (company && ['mistral.ai', 'www.mistral.ai'].includes(u.hostname));
   } catch {
     return false;
   }
 }
 
+const VIES_COUNTRIES = new Set('AT BE BG CY CZ DE DK EE EL ES FI FR HR HU IE IT LT LU LV MT NL PL PT RO SE SI SK XI'.split(' '));
+const vatCode = code => code === 'GR' ? 'EL' : code;
+
+function vatQuery(options, country) {
+  const { vat, vatNumber, vatCountry } = options;
+  if (vat === undefined && vatNumber === undefined && vatCountry === undefined) return {};
+  if (vat !== undefined && vatNumber !== undefined && vat !== vatNumber) {
+    throw new TypeError('Supply a single VAT number using vatNumber or vat.');
+  }
+  const number = vatNumber ?? vat;
+  if (typeof number !== 'string' || (vatCountry !== undefined && typeof vatCountry !== 'string')) {
+    throw new TypeError('Provide the VAT number as text, including any leading zeroes.');
+  }
+  const normalized = number.trim().toUpperCase().replace(/[ .-]/g, '');
+  const prefix = vatCode(normalized.slice(0, 2));
+  const prefixed = VIES_COUNTRIES.has(prefix);
+  const explicit = vatCode((vatCountry || '').trim().toUpperCase());
+  const issuingCountry = explicit || (prefixed ? prefix : vatCode(country));
+  const digits = prefixed ? normalized.slice(2) : normalized;
+  if (!VIES_COUNTRIES.has(issuingCountry) || (prefixed && issuingCountry !== prefix) ||
+      !/^[A-Z0-9]{2,12}$/.test(digits) || !/\d/.test(digits) || /^0+$/.test(digits) ||
+      (issuingCountry === 'DE' && !/^\d{9}$/.test(digits))) {
+    throw new TypeError('Supply a VAT number and matching VIES country code.');
+  }
+  return { vat_country: issuingCountry, vat_number: digits };
+}
+
 export class UltrathinkClient {
   constructor(options = {}) {
-    this.baseUrl = (options.baseUrl || process.env.ULTRATHINK_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, '');
-    this.apiKey = options.apiKey ?? process.env.ULTRATHINK_API_KEY ?? '';
-    this.paymentSignature = options.paymentSignature ?? process.env.X402_PAYMENT_SIGNATURE ?? '';
-    this.userAgent = options.userAgent || 'ultrathink-decision-desk/1.0.0';
+    const env = globalThis.process?.env || {};
+    this.baseUrl = (options.baseUrl || env.ULTRATHINK_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, '');
+    this.apiKey = options.apiKey ?? env.ULTRATHINK_API_KEY ?? '';
+    this.paymentSignature = options.paymentSignature ?? env.X402_PAYMENT_SIGNATURE ?? '';
+    this.userAgent = options.userAgent || 'ultrathink-decision-desk/1.1.0';
     this.fetchImpl = options.fetch || globalThis.fetch;
-    this.timeoutMs = options.timeoutMs || 25000;
+    this.timeoutMs = options.timeoutMs ?? 25000;
+    if (!Number.isInteger(this.timeoutMs) || this.timeoutMs <= 0 || this.timeoutMs > 2147483647) {
+      throw new RangeError('timeoutMs must be a positive integer up to 2147483647.');
+    }
   }
 
   _headers(extra = {}) {
@@ -56,12 +87,13 @@ export class UltrathinkClient {
     const t0 = performance.now();
     try {
       const res = await this.fetchImpl(url, { headers: this._headers(extraHeaders), signal: controller.signal });
-      const latencyMs = Math.round(performance.now() - t0);
       const text = await res.text();
+      const latencyMs = Math.round(performance.now() - t0);
       let body;
       try {
         body = JSON.parse(text);
       } catch {
+        if (res.ok) throw new Error('Gateway returned a non-JSON success response.');
         body = { raw: text };
       }
       return {
@@ -95,12 +127,12 @@ export class UltrathinkClient {
     return this._get('/v1/x402/insider-trades', { ticker: String(ticker || '').trim().toUpperCase(), limit });
   }
 
-  async predictionEdge(query, { limit = 5, forcePaid = false } = {}) {
+  async predictionEdge(query, { forcePaid = false } = {}) {
     const q = String(query || '').trim();
     const path = !forcePaid && this._preferDemo(DEMO_ALLOWLISTS.predictionQueries.has(q.toLowerCase()))
       ? '/v1/demo/prediction-edge'
       : '/v1/x402/prediction-edge';
-    return this._get(path, { q, limit });
+    return this._get(path, { q });
   }
 
   async tokenVerdict(address, chain = '', { forcePaid = false } = {}) {
@@ -112,13 +144,19 @@ export class UltrathinkClient {
     return this._get(path, { address: addr, chain: resolvedChain });
   }
 
-  async companyComplianceDD(company, { country = '', vat = '', domain = '', forcePaid = false } = {}) {
+  async companyComplianceDD(company, options = {}) {
+    const { country = '', domain = '', forcePaid = false } = options;
     const c = String(company || '').trim();
-    const normalized = c.toLowerCase().replace(/[^a-z0-9]/g, '');
-    const path = !forcePaid && this._preferDemo(DEMO_ALLOWLISTS.companies.has(normalized))
+    const cc = String(country || '').trim().toUpperCase();
+    const vat = vatQuery(options, cc);
+    const site = String(domain || '').trim();
+    if (!c && !site && !vat.vat_number) throw new TypeError('Provide a company, website or VAT number.');
+    const allowed = !vat.vat_number && DEMO_ALLOWLISTS.companies.has(c.toLowerCase()) &&
+      (!site || isDemoWebUrl(site, true));
+    const path = !forcePaid && this._preferDemo(allowed)
       ? '/v1/demo/company-compliance-dd'
       : '/v1/x402/company-compliance-dd';
-    return this._get(path, { company: c, country, vat, domain });
+    return this._get(path, { company: c, country: cc, ...vat, domain: site });
   }
 
   async webExtract(url, { maxChars = 12000, forcePaid = false } = {}) {
@@ -140,8 +178,16 @@ export class UltrathinkClient {
         signal: controller.signal,
       });
       const text = await res.text();
-      if (!text.trim()) return null;
-      return JSON.parse(text);
+      if (!res.ok) throw new Error('MCP request failed with HTTP ' + res.status + '.');
+      if (!text.trim() && payload?.id === undefined) return null;
+      let message;
+      try { message = JSON.parse(text); }
+      catch { throw new Error('MCP gateway returned an empty or invalid JSON response.'); }
+      if (!message || message.jsonrpc !== '2.0' || (payload.id !== undefined && message.id !== payload.id) ||
+          !('result' in message || 'error' in message)) {
+        throw new Error('MCP gateway returned an invalid or mismatched response.');
+      }
+      return message;
     } finally {
       clearTimeout(timer);
     }
@@ -149,7 +195,8 @@ export class UltrathinkClient {
 
   async listTools() {
     const resp = await this.mcpRequest({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
-    return resp?.result?.tools || [];
+    if (!Array.isArray(resp?.result?.tools)) throw new Error('MCP tool discovery failed.');
+    return resp.result.tools;
   }
 
   async callTool(name, args = {}) {
@@ -168,7 +215,7 @@ export function createOpenAITools(client = new UltrathinkClient()) {
       type: 'function',
       function: {
         name: 'equity_due_diligence',
-        description: 'Live SEC XBRL fundamentals (revenue, YoY, margin, cash, debt), Form 4 insider trades, and 10-K/8-K filings.',
+        description: 'SEC financial facts and insider activity. Check the reported period and XBRL staleness flags.',
         parameters: {
           type: 'object',
           properties: { ticker: { type: 'string', description: 'US public stock ticker (e.g. NVDA, AAPL, MSFT)' } },
@@ -180,12 +227,11 @@ export function createOpenAITools(client = new UltrathinkClient()) {
       type: 'function',
       function: {
         name: 'prediction_market_edge',
-        description: 'Live Polymarket CLOB orderbook depth, 5-tier slippage ($100-$10k), imbalance, and Kalshi net arb edge.',
+        description: 'One Polymarket market with order-book depth, slippage estimates and a possible indicative Kalshi comparison. Settlement terms are unverified.',
         parameters: {
           type: 'object',
           properties: {
             query: { type: 'string', description: 'Topic query (e.g. bitcoin, ethereum, fed, ai)' },
-            limit: { type: 'number', description: 'Max markets to return (default 3)' },
           },
           required: ['query'],
         },
@@ -195,7 +241,7 @@ export function createOpenAITools(client = new UltrathinkClient()) {
       type: 'function',
       function: {
         name: 'token_safety_verdict',
-        description: 'Solana/Base/EVM token rugpull & honeypot check (RugCheck/GoPlus + DexScreener 4-pillar risk breakdown).',
+        description: 'Token market and risk indicators from available sources. Review coverage and risk flags.',
         parameters: {
           type: 'object',
           properties: {
@@ -210,12 +256,15 @@ export function createOpenAITools(client = new UltrathinkClient()) {
       type: 'function',
       function: {
         name: 'company_compliance_dd',
-        description: 'Company KYB, sanctions (OpenSanctions/OFAC/EU), EU VIES VAT, GLEIF LEI, and UCP audit.',
+        description: 'Company registry search or EU VAT validation, with optional website checks. Review source coverage before using results.',
         parameters: {
           type: 'object',
           properties: {
             company: { type: 'string', description: 'Company name (e.g. Mistral, SAP)' },
-            country: { type: 'string', description: '2-letter ISO country code' },
+            country: { type: 'string', description: 'Registry lookup in FR, PL, CZ, NO, BR or GLOBAL.' },
+            vat_country: { type: 'string', description: 'Two-letter issuing country for VIES.' },
+            vat_number: { type: 'string', description: 'VAT number for VIES lookup on the full route.' },
+            domain: { type: 'string', description: 'Optional public website URL.' },
           },
           required: ['company'],
         },
@@ -240,11 +289,14 @@ export function createOpenAITools(client = new UltrathinkClient()) {
       case 'equity_due_diligence':
         return client.equityDD(args.ticker);
       case 'prediction_market_edge':
-        return client.predictionEdge(args.query, { limit: args.limit ?? 3 });
+        return client.predictionEdge(args.query);
       case 'token_safety_verdict':
         return client.tokenVerdict(args.address, args.chain);
       case 'company_compliance_dd':
-        return client.companyComplianceDD(args.company, { country: args.country });
+        return client.companyComplianceDD(args.company, {
+          country: args.country, domain: args.domain, vatCountry: args.vat_country ?? args.vatCountry,
+          vatNumber: args.vat_number ?? args.vatNumber, vat: args.vat,
+        });
       case 'web_extract_markdown':
         return client.webExtract(args.url);
       default:

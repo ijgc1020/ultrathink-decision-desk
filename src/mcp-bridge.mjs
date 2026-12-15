@@ -30,9 +30,13 @@ export function startMcpStdioBridge(options = {}) {
       return;
     }
 
+    if (!msg || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
+      output.write(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } }) + '\n');
+      return;
+    }
     // JSON-RPC notifications (no id) require no response
-    const isNotification = msg.id === undefined || msg.id === null;
-    if (msg.method === 'notifications/initialized' || msg.method === 'notifications/cancelled') {
+    const isNotification = msg.id === undefined;
+    if (isNotification && (msg.method === 'notifications/initialized' || msg.method === 'notifications/cancelled')) {
       return;
     }
 

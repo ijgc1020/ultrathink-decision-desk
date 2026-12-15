@@ -1,3 +1,39 @@
+// Structural types keep Node and DOM ambient declarations optional for consumers.
+export interface DeskFetchResponse {
+  readonly ok: boolean;
+  readonly status: number;
+  readonly headers: { get(name: string): string | null };
+  text(): Promise<string>;
+}
+export type DeskFetch = typeof globalThis extends { fetch: infer F } ? F : (
+  (url: string, init: { method?: string; body?: string; headers: Record<string, string>; signal: unknown }) => Promise<DeskFetchResponse>
+);
+
+export interface DeskInput {
+  on(event: string, listener: (...args: any[]) => void): unknown;
+  pause(): unknown;
+  resume(): unknown;
+}
+export interface DeskOutput { write(chunk: string): unknown }
+export interface DeskBridge {
+  close(): void;
+  pause(): unknown;
+  resume(): unknown;
+  on(event: 'close', listener: () => void): unknown;
+  on(event: 'line', listener: (line: string) => void): unknown;
+}
+
+export interface CompanyLookupOptions {
+  country?: string;
+  /** Compatibility alias for vatNumber. */
+  vat?: string;
+  vatNumber?: string;
+  vatCountry?: string;
+  domain?: string;
+  forcePaid?: boolean;
+}
+
+
 export declare const DEFAULT_BASE_URL: string;
 
 export declare const DEMO_ALLOWLISTS: Readonly<{
@@ -13,7 +49,7 @@ export interface UltrathinkClientOptions {
   apiKey?: string;
   paymentSignature?: string;
   userAgent?: string;
-  fetch?: typeof globalThis.fetch;
+  fetch?: DeskFetch;
   timeoutMs?: number;
 }
 
@@ -35,9 +71,9 @@ export declare class UltrathinkClient {
   constructor(options?: UltrathinkClientOptions);
   equityDD(ticker: string, opts?: { limit?: number; forcePaid?: boolean }): Promise<UltrathinkResponse>;
   insiderTrades(ticker: string, opts?: { limit?: number }): Promise<UltrathinkResponse>;
-  predictionEdge(query: string, opts?: { limit?: number; forcePaid?: boolean }): Promise<UltrathinkResponse>;
+  predictionEdge(query: string, opts?: { forcePaid?: boolean }): Promise<UltrathinkResponse>;
   tokenVerdict(address: string, chain?: string, opts?: { forcePaid?: boolean }): Promise<UltrathinkResponse>;
-  companyComplianceDD(company: string, opts?: { country?: string; vat?: string; domain?: string; forcePaid?: boolean }): Promise<UltrathinkResponse>;
+  companyComplianceDD(company: string, opts?: CompanyLookupOptions): Promise<UltrathinkResponse>;
   webExtract(url: string, opts?: { maxChars?: number; forcePaid?: boolean }): Promise<UltrathinkResponse>;
   mcpRequest(payload: Record<string, any>): Promise<any>;
   listTools(): Promise<Array<{ name: string; description?: string; inputSchema?: any }>>;
@@ -51,7 +87,7 @@ export declare function createOpenAITools(client?: UltrathinkClient): {
 
 export declare function startMcpStdioBridge(options?: UltrathinkClientOptions & {
   client?: UltrathinkClient;
-  input?: NodeJS.ReadableStream;
-  output?: NodeJS.WritableStream;
-  stderr?: NodeJS.WritableStream;
-}): import('node:readline').Interface;
+  input?: DeskInput;
+  output?: DeskOutput;
+  stderr?: DeskOutput;
+}): DeskBridge;
