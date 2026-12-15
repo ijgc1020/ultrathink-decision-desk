@@ -37,13 +37,16 @@ function publicOffers(body, endpoint) {
       body.invalidReason != null || (body.error && body.error !== 'Payment Required') ||
       !Array.isArray(body.accepts) || !body.accepts.length || body.accepts.length > 2) return null;
   const offers = body.accepts.map(offer);
-  if (offers.includes(null) || new Set(offers.map(o => o.network)).size !== offers.length) return null;
+  if (offers.includes(null) || new Set(offers.map(o => o.network)).size !== offers.length ||
+      new Set(offers.map(o => o.amountAtomic)).size !== 1) return null;
   return offers;
 }
 
 export function readQuote(body, headers, endpoint) {
   const offers = publicOffers(body, endpoint);
-  if (!offers) return null;
+  // An offer without v2 payment terms in the response header cannot be used
+  // by a standard x402 client. Do not present a body-only example as a quote.
+  if (!offers || !headers.get('payment-required')) return null;
   for (const name of ['payment-required', 'x-payment-required']) {
     const value = headers.get(name);
     if (value !== null && JSON.stringify(publicOffers(decode(value), endpoint)) !== JSON.stringify(offers)) return null;

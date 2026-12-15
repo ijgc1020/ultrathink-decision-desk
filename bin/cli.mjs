@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { verifyResult } from '../src/receipt.mjs';
 import { UltrathinkClient } from '../src/client.mjs';
 import { startMcpStdioBridge } from '../src/mcp-bridge.mjs';
 
@@ -7,6 +8,44 @@ const asJson = args.includes('--json');
 const free = args.includes('--free');
 const cleanArgs = args.filter((a) => a !== '--json' && a !== '--free');
 const cmd = (cleanArgs[0] || '').toLowerCase();
+
+function parseSecArgs(values) {
+  const options = Object.create(null);
+  const names = new Map([['--limit','limit'],['--form-type','form_type'],['--transaction-type','transaction_type']]);
+  for (let i = 0; i < values.length; i += 2) {
+    const key = names.get(values[i]), val = values[i + 1];
+    if (!key || key in options || !val?.trim() || val.startsWith('--')) {
+      throw new Error('Supply one value per SEC flag after the ticker.');
+    }
+    if (key === 'limit' && !/^[1-9]\d?$/.test(val)) throw new Error('Use a positive integer filing limit.');
+    options[key] = key === 'limit' ? Number(val) : val;
+  }
+  return options;
+}
+
+async function verifyStdin() {
+  const bad = () => { throw Object.assign(new Error('Supply one original gateway result or successful Desk JSON response on stdin.'), {code:'RESULT_INVALID'}); };
+  if (cleanArgs.length !== 1 || process.stdin.isTTY) bad();
+  const parts = [];
+  let total = 0;
+  for await (const chunk of process.stdin) {
+    total += chunk.length;
+    if (total > 8 * 1024 * 1024) bad();
+    parts.push(chunk);
+  }
+  let record;
+  try {
+    record = JSON.parse(new TextDecoder('utf-8', {fatal:true}).decode(Buffer.concat(parts)));
+  } catch { bad(); }
+  if (record && Object.hasOwn(record, 'raw')) {
+    if (record.ok !== true || record.status !== 200 || JSON.stringify(record.raw) !== JSON.stringify(record.data)) bad();
+    const receipt = await verifyResult(record.raw);
+    if ((record.feedbackCode !== undefined && record.feedbackCode !== receipt.feedbackCode) ||
+        (record.receipt !== undefined && Object.keys(receipt).some(k => receipt[k] !== record.receipt?.[k]))) bad();
+    return receipt;
+  }
+  return verifyResult(record);
+}
 
 function parseCompanyArgs(values) {
   const positional = [];
@@ -39,6 +78,7 @@ USAGE:
   ultrathink-decision-desk                  Start stdio MCP bridge (41 tools for Claude/Cursor/Windsurf)
   ultrathink-decision-desk mcp              Start stdio MCP bridge explicitly
   ultrathink-decision-desk actors [words]   Search Apify listings locally for free. Starts no runs.
+  ultrathink-decision-desk verify          Check a saved result's checksum offline via stdin
   ultrathink-decision-desk quote insider-trades NVDA --json   Check USDC offers without credentials
   Quote products: insider-trades, equity-dd, prediction-edge, token-verdict, company-compliance-dd, web-extract
   ultrathink-decision-desk insider-trades <TICKER>  Full SEC filings route
@@ -51,6 +91,11 @@ USAGE:
   ultrathink-decision-desk tools            List all 41 live MCP tools on the edge gateway
   ultrathink-decision-desk bench            Measure 3 requests per public demo with observed cache status
 
+SEC FLAGS after ticker (including quote):
+  --limit N                                 Equity 1–8 (default 5), insider trades 1–10 (default 10)
+  --form-type FORM                          4, 4/A, 5 or 5/A
+  --transaction-type TYPE                   Code or label. P includes private purchases.
+
 FLAGS & ENV:
   --json                                    Print the structured response as JSON
   --free                                    Ignore configured API and payment headers
@@ -62,6 +107,11 @@ FLAGS & ENV:
 
 function printOffers(payment) {
   console.log('Quote only. No payment was submitted.');
+  if (payment.request) {
+    const {path, params, withheld} = payment.request;
+    console.log('GET ' + path + '  ' + JSON.stringify(params));
+    if (withheld?.length) console.log('Private inputs omitted from display: ' + withheld.join(', '));
+  }
   for (const offer of payment.offers) {
     console.log('  ' + offer.amountUsdc + ' USDC on ' + offer.network + ' to ' + offer.payTo);
   }
@@ -113,17 +163,26 @@ if (!cmd || cmd === 'mcp') {
       console.error('No valid payment quote. Check the requested product and access method.');
       return;
     }
+    if (res.receipt) console.log('Result checksum verified ' + res.receipt.feedbackCode +
+      (res.receipt.partial ? ' (partial coverage)' : ''));
     console.log(JSON.stringify(res.data, null, 2));
   };
 
-  try {
+  async function run() {
+    if (cmd === 'verify') {
+      const proof = await verifyStdin();
+      if (asJson) console.log(JSON.stringify(proof, null, 2));
+      else console.log('Checksum verified for ' + proof.engine + ' at ' + proof.timestampUtc +
+        (proof.partial ? ' (partial)' : '') + '. This does not confirm payment or source accuracy.');
+      return;
+    }
     const client = new UltrathinkClient(options);
-    const maxArgs = new Map([['equity', 1], ['insider-trades', 1], ['token', 2], ['prediction', 1], ['web', 1]]);
+    const maxArgs = new Map([['token', 2], ['prediction', 1], ['web', 1]]);
     if (maxArgs.has(cmd) && (cleanArgs.length - 1 > maxArgs.get(cmd) ||
         cleanArgs.slice(1).some(arg => !arg.trim() || arg.startsWith('--')))) {
       throw new Error('Check command arguments. Quote multiword inputs as one value.');
     }
-    if (client.paymentSignature && (maxArgs.has(cmd) || cmd === 'compliance') && cleanArgs.length < 2) {
+    if (client.paymentSignature && (maxArgs.has(cmd) || ['equity','insider-trades','compliance'].includes(cmd)) && cleanArgs.length < 2) {
       throw new Error('Specify the intended input before using a payment authorization.');
     }
     if (cmd === 'actors') {
@@ -135,7 +194,9 @@ if (!cmd || cmd === 'mcp') {
     } else if (cmd === 'quote') {
       const [, product, value, modifier] = cleanArgs;
       let params = {}, target = value;
-      if (product === 'company-compliance-dd' && cleanArgs.length > 2) {
+      if (product === 'equity-dd' || product === 'insider-trades') {
+        params = parseSecArgs(cleanArgs.slice(3));
+      } else if (product === 'company-compliance-dd' && cleanArgs.length > 2) {
         const parsed = parseCompanyArgs(cleanArgs.slice(2));
         params = parsed.options;
         target = parsed.company;
@@ -146,23 +207,23 @@ if (!cmd || cmd === 'mcp') {
       if (asJson) console.log(JSON.stringify(quote, null, 2));
       else printOffers(quote);
     } else if (cmd === 'insider-trades') {
-      render(await client.insiderTrades(cleanArgs[1]), 'insider-trades');
+      render(await client.insiderTrades(cleanArgs[1], parseSecArgs(cleanArgs.slice(2))), 'insider-trades');
     } else if (cmd === 'equity') {
-      const ticker = cleanArgs[1] || 'NVDA';
-      render(await client.equityDD(ticker), `equity-dd ${ticker.toUpperCase()}`);
+      const ticker = cleanArgs[1] ?? 'NVDA';
+      render(await client.equityDD(ticker, parseSecArgs(cleanArgs.slice(2))), `equity-dd ${ticker.toUpperCase()}`);
     } else if (cmd === 'prediction') {
       const q = cleanArgs[1] || 'bitcoin';
-      render(await client.predictionEdge(q), `prediction-edge "${q}"`);
+      render(await client.predictionEdge(q), 'prediction-edge');
     } else if (cmd === 'token') {
       const addr = cleanArgs[1] || 'So11111111111111111111111111111111111111112';
       const chain = cleanArgs[2] || '';
       render(await client.tokenVerdict(addr, chain), `token-verdict ${addr.slice(0, 10)}...`);
     } else if (cmd === 'compliance') {
       const { company, options: companyOptions } = parseCompanyArgs(cleanArgs.slice(1));
-      render(await client.companyComplianceDD(company, companyOptions), `company-compliance-dd ${company}`);
+      render(await client.companyComplianceDD(company, companyOptions), 'company-compliance-dd');
     } else if (cmd === 'web') {
       const url = cleanArgs[1] || 'https://eurocompliancestudio.com';
-      render(await client.webExtract(url), `web-extract ${url}`);
+      render(await client.webExtract(url), 'web-extract');
     } else if (cmd === 'tools') {
       const tools = await client.listTools();
       if (asJson) {
@@ -206,6 +267,9 @@ if (!cmd || cmd === 'mcp') {
       printHelp();
       process.exitCode = 1;
     }
+  }
+  try {
+    await run();
   } catch (err) {
     if (asJson) console.log(JSON.stringify({ ok: false, code: err?.code || 'REQUEST_FAILED', error: err.message }));
     else console.error('Error: ' + err.message);

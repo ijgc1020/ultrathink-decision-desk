@@ -149,8 +149,9 @@ test('network-specific demo eligibility preserves Solana case, EVM case and USD 
 });
 
 test('CLI quote never attaches ambient credentials and prints decimal USDC', () => {
+  const body = challenge('/v1/x402/insider-trades');
   const stub = 'globalThis.fetch=async (url,init)=>{if(init.redirect!=="error"||init.headers["payment-signature"]||init.headers["x-api-key"])throw Error("unexpected headers");return Response.json(' +
-    JSON.stringify(challenge('/v1/x402/insider-trades')) + ',{status:402})}';
+    JSON.stringify(body) + ',' + JSON.stringify({status:402, headers:{'payment-required':encode(body)}}) + ')}';
   const script = stub + ';await import(' + JSON.stringify(new URL('../bin/cli.mjs', import.meta.url).href) + ');';
   const r = spawnSync(process.execPath, ['--input-type=module', '--eval', script,
     fileURLToPath(new URL('../bin/cli.mjs', import.meta.url)), 'quote', 'insider-trades', 'NVDA', '--json'], {

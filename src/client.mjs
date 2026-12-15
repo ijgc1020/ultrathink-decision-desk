@@ -1,3 +1,4 @@
+import { checkResponse } from './receipt.mjs';
 import { paymentResult, readQuote, unknownPayment } from './payment.mjs';
 import { listActors } from './actors.mjs';
 
@@ -91,7 +92,17 @@ function requiredText(value, label) {
   return value.trim();
 }
 
-function secParams(ticker, limit, maximum) {
+const quoteFields = new Map([
+  ['prediction-edge',[]], ['web-extract',['maxChars']], ['token-verdict',['chain']],
+  ['company-compliance-dd',['country','domain','vat','vatNumber','vatCountry']],
+]);
+const secKeys = new Set(['limit', 'forcePaid', 'transaction_type', 'transactionType', 'form_type', 'formType']);
+function secParams(ticker, options, maximum) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Object.keys(options).some(k => !secKeys.has(k))) {
+    throw new TypeError('Use only limit, formType and transactionType as SEC filters.');
+  }
+  const {limit = maximum === 8 ? 5 : 10, transaction_type, transactionType, form_type, formType} = options;
   const t = requiredText(ticker, 'ticker or CIK').toUpperCase();
   if (!/^[A-Z0-9]+(?:[.-][A-Z0-9]+)*$/.test(t) || t.length > 20 || /^\d{11,}$/.test(t)) {
     throw new TypeError('Provide a US ticker or CIK.');
@@ -99,7 +110,35 @@ function secParams(ticker, limit, maximum) {
   if (!Number.isInteger(limit) || limit < 1 || limit > maximum) {
     throw new RangeError('Use an integer filing limit from 1 through ' + maximum + '.');
   }
-  return { ticker: t, limit };
+  if ((transaction_type !== undefined && transactionType !== undefined) ||
+      (form_type !== undefined && formType !== undefined)) {
+    throw new TypeError('Supply each SEC filter once, using a single spelling.');
+  }
+  const params = { ticker: t, limit };
+  if (formType !== undefined || form_type !== undefined) {
+    const form = requiredText(formType ?? form_type, 'SEC form').toUpperCase();
+    if (!['4', '4/A', '5', '5/A'].includes(form)) throw new TypeError('Use SEC form 4, 4/A, 5 or 5/A.');
+    params.form_type = form;
+  }
+  if (transactionType !== undefined || transaction_type !== undefined) {
+    const tx = requiredText(transactionType ?? transaction_type, 'transaction type').toLowerCase();
+    if (!/^[a-z][a-z _-]{0,63}$/.test(tx)) throw new TypeError('Supply an SEC transaction code or label.');
+    params.transaction_type = tx;
+  }
+  return params;
+}
+
+// Never copy a custom URL, VAT identifier, or free-form query into a quote.
+function describeRequest(path, params) {
+  const safe = {};
+  const withheld = [];
+  for (const [k,v] of Object.entries(params)) {
+    if (v === undefined || v === null || v === '') continue;
+    if (['ticker','limit','form_type','transaction_type','address','chain','max_chars'].includes(k) ||
+        (['country','vat_country'].includes(k) && /^(?:[A-Z]{2}|GLOBAL)$/.test(v))) safe[k] = v;
+    else withheld.push(k);
+  }
+  return {method:'GET', path, params:safe, ...(withheld.length ? {withheld} : {})};
 }
 
 function safeSite(value) {
@@ -135,7 +174,7 @@ export class UltrathinkClient {
       apiKey: { writable: true, value: options.apiKey ?? env.ULTRATHINK_API_KEY ?? '' },
       paymentSignature: { writable: true, value: options.paymentSignature ?? env.X402_PAYMENT_SIGNATURE ?? '' },
     });
-    this.userAgent = options.userAgent || 'ultrathink-decision-desk/1.3.0';
+    this.userAgent = options.userAgent || 'ultrathink-decision-desk/1.4.0';
     this.fetchImpl = options.fetch || globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? 25000;
     if (!Number.isInteger(this.timeoutMs) || this.timeoutMs <= 0 || this.timeoutMs > 2147483647) {
@@ -191,10 +230,12 @@ export class UltrathinkClient {
         body = { raw: text };
       }
       if (res.ok) validateSuccess(path, res, body);
+      const receipt = res.ok ? await checkResponse(body, res, path, params) : undefined;
       const payment = signature ? paymentResult(res, body, signature)
         : res.status === 402 && !this.apiKey ? readQuote(body, res.headers, this.baseUrl + path) : null;
       // A signed call is successful only with a matching settlement receipt.
       // Do not return echoed provider details or unconfirmed data on a payment error.
+      if (payment?.status === 'quote') payment.request = describeRequest(path, params);
       const failedPayment = signature && payment.status !== 'gateway_reported';
       if (failedPayment) body = { error: payment.message, code: payment.status === 'unknown' ? 'SETTLEMENT_UNKNOWN' : 'PAYMENT_FAILED' };
       const feedback = res.headers.get('x-feedback-code');
@@ -206,6 +247,7 @@ export class UltrathinkClient {
         serverTiming: guardedText(res.headers.get('server-timing'), headers) || null,
         version: guardedText(res.headers.get('x-ultrathink-version'), headers) || null,
         ...(payment ? { payment } : {}),
+        ...(receipt && !failedPayment ? {receipt} : {}),
         ...(/^ut-[a-f0-9]{12}$/.test(feedback) ? { feedbackCode: feedback } : {}),
         data: body?.data?.[0] ?? body,
         raw: body,
@@ -223,6 +265,11 @@ export class UltrathinkClient {
   }
 
   async quote(product, value, options = {}) {
+    const allowed = quoteFields.get(product);
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Object.keys(options).some(k => allowed ? !allowed.includes(k) : !secKeys.has(k) || k === 'forcePaid')) {
+      throw new TypeError('Unsupported quote option. Choose fields for the requested product.');
+    }
     // A separate client keeps even ambient credentials off this request.
     const visitor = new UltrathinkClient({
       baseUrl: this.baseUrl, fetch: this.fetchImpl, timeoutMs: this.timeoutMs,
@@ -242,23 +289,23 @@ export class UltrathinkClient {
     if (reply.status !== 402 || reply.payment?.status !== 'quote') {
       throw new Error('No valid x402 quote received (HTTP ' + reply.status + '). No payment was submitted.');
     }
-    return { product, status: 'quote', offers: reply.payment.offers };
+    return { product, ...reply.payment };
   }
 
   _preferDemo(isAllowed) {
     return Boolean(isAllowed && !this.apiKey && !this.paymentSignature);
   }
 
-  async equityDD(ticker, { limit = 5, forcePaid = false } = {}) {
-    const { ticker: t } = secParams(ticker, limit, 8);
-    const path = !forcePaid && this._preferDemo(DEMO_ALLOWLISTS.tickers.has(t.replace(/-USD$/, '')))
+  async equityDD(ticker, options = {}) {
+    const params = secParams(ticker, options, 8);
+    const path = !options.forcePaid && this._preferDemo(DEMO_ALLOWLISTS.tickers.has(params.ticker.replace(/-USD$/, '')))
       ? '/v1/demo/equity-dd'
       : '/v1/x402/equity-dd';
-    return this._get(path, { ticker: t, limit });
+    return this._get(path, params);
   }
 
-  async insiderTrades(ticker, { limit = 10 } = {}) {
-    return this._get('/v1/x402/insider-trades', secParams(ticker, limit, 10));
+  async insiderTrades(ticker, options = {}) {
+    return this._get('/v1/x402/insider-trades', secParams(ticker, options, 10));
   }
 
   async predictionEdge(query, { forcePaid = false } = {}) {
@@ -368,7 +415,13 @@ export function createOpenAITools(client = new UltrathinkClient()) {
         description: 'SEC financial facts and insider activity. Check the reported period and XBRL staleness flags.',
         parameters: {
           type: 'object',
-          properties: { ticker: { type: 'string', description: 'US public stock ticker (e.g. NVDA, AAPL, MSFT)' } },
+          properties: {
+            ticker: { type: 'string', description: 'US public stock ticker or CIK' },
+            limit: { type: 'integer', minimum: 1, maximum: 8, default: 5 },
+            transaction_type: { type: 'string', description: 'Code P includes private purchases. Use a single code or label.' },
+            form_type: { type: 'string', enum: ['4','4/A','5','5/A'] },
+          },
+          additionalProperties: false,
           required: ['ticker'],
         },
       },
@@ -436,8 +489,10 @@ export function createOpenAITools(client = new UltrathinkClient()) {
 
   async function execute(name, args = {}) {
     switch (name) {
-      case 'equity_due_diligence':
-        return client.equityDD(args.ticker);
+      case 'equity_due_diligence': {
+        const {ticker, ...filters} = args;
+        return client.equityDD(ticker, filters);
+      }
       case 'prediction_market_edge':
         return client.predictionEdge(args.query);
       case 'token_safety_verdict':

@@ -63,13 +63,38 @@ export interface PriceOffer {
   amountAtomic: string;
   amountUsdc: string;
 }
+export interface SecFilters {
+  limit?: number;
+  formType?: '4' | '4/A' | '5' | '5/A';
+  form_type?: SecFilters['formType'];
+  transactionType?: string;
+  transaction_type?: string;
+}
+export interface QuoteRequest {
+  method: 'GET';
+  path: string;
+  params: Record<string,string|number>;
+  /** Names of inputs withheld from display. */
+  withheld?: string[];
+}
+export interface ResultReceipt {
+  status: 'verified';
+  sha256: string;
+  feedbackCode: string;
+  engine: string;
+  timestampUtc: string;
+  partial: boolean;
+}
+/** Checks the result checksum. No network requests or payment verification. */
+export declare function verifyResult(record: unknown): Promise<ResultReceipt>;
 export interface PriceQuote {
+  request: QuoteRequest;
   product: QuoteProduct;
   status: 'quote';
   offers: PriceOffer[];
 }
 export type PaymentResult =
-  | { status: 'quote'; offers: PriceOffer[] }
+  | { status: 'quote'; offers: PriceOffer[]; request: QuoteRequest }
   | { status: 'gateway_reported'; network: string; transaction: string; amountUsdc: string }
   | { status: 'rejected' | 'not_settled' | 'unknown'; message: string };
 
@@ -84,6 +109,7 @@ export interface UltrathinkResponse<T = any> {
   raw: any;
   payment?: PaymentResult;
   feedbackCode?: string;
+  receipt?: ResultReceipt;
 }
 
 export interface ActorListing {
@@ -124,11 +150,14 @@ export declare class UltrathinkClient {
   constructor(options?: UltrathinkClientOptions);
   /** Fetch public listings anonymously and filter locally. Never starts an Actor. */
   listActors(query?: string): Promise<ActorDirectory>;
-  quote(product: QuoteProduct, value: string, options?: Omit<CompanyLookupOptions, 'forcePaid'> & {
-    limit?: number; chain?: string; maxChars?: number;
-  }): Promise<PriceQuote>;
-  equityDD(ticker: string, opts?: { limit?: number; forcePaid?: boolean }): Promise<UltrathinkResponse>;
-  insiderTrades(ticker: string, opts?: { limit?: number }): Promise<UltrathinkResponse>;
+  quote<P extends QuoteProduct>(product: P, value: string, options?:
+    P extends 'company-compliance-dd' ? Omit<CompanyLookupOptions,'forcePaid'> :
+    P extends 'insider-trades' | 'equity-dd' ? SecFilters :
+    P extends 'token-verdict' ? {chain?: string} :
+    P extends 'web-extract' ? {maxChars?: number} : Record<string,never>
+  ): Promise<PriceQuote>;
+  equityDD(ticker: string, opts?: SecFilters & { forcePaid?: boolean }): Promise<UltrathinkResponse>;
+  insiderTrades(ticker: string, opts?: SecFilters): Promise<UltrathinkResponse>;
   predictionEdge(query: string, opts?: { forcePaid?: boolean }): Promise<UltrathinkResponse>;
   tokenVerdict(address: string, chain?: string, opts?: { forcePaid?: boolean }): Promise<UltrathinkResponse>;
   companyComplianceDD(company: string, opts?: CompanyLookupOptions): Promise<UltrathinkResponse>;

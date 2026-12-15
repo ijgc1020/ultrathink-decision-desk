@@ -1,6 +1,19 @@
 # Ultrathink Decision Desk
 
-A Node.js 18+ command line, JavaScript client with TypeScript declarations, and local stdio bridge for the [Ultrathink gateway](https://api.eurocompliancestudio.com/benchmarks). There are no runtime package dependencies.
+A Node.js 18+ command line, JavaScript client with TypeScript declarations, and local stdio bridge for the [Ultrathink gateway](https://eurocompliancestudio.com/benchmarks). There are no runtime package dependencies.
+
+## Check a result before using it
+
+A filing lookup, its price quote and a payment receipt answer different questions. Start with a free result. The following commands require Node.js, npm and Git. Run them in a terminal that supports pipes.
+
+```sh
+npx -y github:ijgc1020/ultrathink-decision-desk equity NVDA --free --json | npx -y github:ijgc1020/ultrathink-decision-desk verify --json
+npx -y github:ijgc1020/ultrathink-decision-desk quote insider-trades NVDA --form-type 4 --transaction-type P --limit 5 --json
+```
+
+Once the CLI is installed, `verify` works offline. Pipe a gateway result or the successful Desk JSON response to stdin in UTF-8, up to 8 MiB. The command checks the SHA-256 checksum of the original compact JSON, preserving key order. Whitespace outside strings may change. Reordering keys or changing a value invalidates the checksum. The result includes the observation time and a partial coverage flag. Verify the origin and review source coverage separately. Anyone able to replace the record can recompute its checksum. A matching digest cannot prove origin, freshness, accuracy or settlement.
+
+The SDK checks stamped HTTP results automatically. It compares the route and, where available, the requested issuer or token chain and address. The optional `response.receipt` contains the result of that check. Unstamped responses from legacy adapters have no receipt. To check the original record later, use `await verifyResult(response.raw)`. A failed result check raises `RESULT_INVALID`. If a payment authorization was sent, delivery failure raises `SETTLEMENT_UNKNOWN`. Check the transaction before retrying.
 
 ## Try the public examples
 
@@ -105,7 +118,11 @@ for (const { network, amountUsdc } of quote.offers) {
 }
 ```
 
-For insider trades, use the existing SDK method `insiderTrades` or the command `ultrathink-decision-desk insider-trades NVDA`. The default is ten recent filings. Equity reports use six by default, up to eight. Quote requests validate the payment terms and do not establish that the underlying data is available.
+A quote requires the v2 `PAYMENT-REQUIRED` response header. The client checks the offers against the JSON body and rejects conflicting network prices. Use `quote.request` to check the selected product and public inputs. A discovery example can describe a different issuer. The client omits free text, VAT identifiers and custom URLs from the quote display. The names of omitted inputs appear under `request.withheld`. The price quote still sends those inputs to your chosen gateway for validation. The payment protocol does not bind the displayed filters to a future request. Review the exact selectors before authorizing it.
+
+Equity and insider queries accept `limit`, `transactionType` and `formType`. The wire spellings `transaction_type` and `form_type` also work. Use each selector once. The CLI accepts `--limit`, `--transaction-type` and `--form-type` after the ticker for both lookups and quotes. Transaction filters narrow the listed rows. Cluster summaries retain the filing sample. Code P includes private purchases.
+
+For insider trades, use the existing SDK method `insiderTrades` or the command `ultrathink-decision-desk insider-trades NVDA`. The default is ten recent filings. Equity reports use five by default, up to eight. Quote requests validate the payment terms and do not establish that the underlying data is available.
 
 ## Access and costs
 
