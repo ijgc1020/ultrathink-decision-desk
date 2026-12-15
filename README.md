@@ -71,9 +71,50 @@ Clients with remote HTTP MCP support can connect directly to [the MCP endpoint](
 
 The gateway supports registry queries for FR, PL, CZ, NO, BR and GLOBAL. Some registries need a local identifier. A VAT lookup uses the full company route even for a demo company. Use CLI options `--vat` and `--vat-country` or pass `vatNumber` and `vatCountry` to `companyComplianceDD`. The existing `vat` alias remains supported. A country prefix on the number or the supplied registry country can provide the issuing country. The client sends both `vat_country` and `vat_number` and rejects contradictory VAT details.
 
+## Check a price before a purchase
+
+Run a quote to see the current USDC amount, public recipient and network offered by the gateway. The quote sends the requested lookup to the full route with both authorization headers disabled. It expects an HTTP 402 challenge. A valid quote exits successfully. The lookup itself still requires separate authorization.
+
+```sh
+ultrathink-decision-desk quote insider-trades NVDA --json
+ultrathink-decision-desk quote equity-dd AAPL
+ultrathink-decision-desk quote prediction-edge "federal reserve"
+ultrathink-decision-desk quote token-verdict So11111111111111111111111111111111111111112 solana
+ultrathink-decision-desk quote company-compliance-dd Mistral FR
+ultrathink-decision-desk quote web-extract https://example.com
+```
+
+The SDK accepts the same product names. Decimal USDC and atomic amounts are strings so callers can compare them exactly.
+
+```js
+import { UltrathinkClient } from 'ultrathink-decision-desk';
+
+const desk = new UltrathinkClient({ apiKey: '', paymentSignature: '' });
+const quote = await desk.quote('insider-trades', 'NVDA');
+for (const { network, amountUsdc } of quote.offers) {
+  console.log(network, amountUsdc, 'USDC');
+}
+```
+
+For insider trades, use the existing SDK method `insiderTrades` or the command `ultrathink-decision-desk insider-trades NVDA`. The default is ten recent filings. Equity reports use six by default, up to eight. Quote requests validate the payment terms and do not establish that the underlying data is available.
+
 ## Access and costs
 
-Outside the public examples the gateway can return HTTP 402 with an x402 payment challenge. The client never signs a payment or automatically retries a challenge. Read the returned price and network before authorizing a request. For a request you intend to authorize, use `ULTRATHINK_API_KEY` or a request-specific `X402_PAYMENT_SIGNATURE`. Keep credentials out of source files. An authenticated client prefers the full routes, including for demo queries. Use `ULTRATHINK_BASE_URL` only with a gateway you trust.
+A regular lookup without credentials can return HTTP 402 and a quote. The CLI exits with an error for the unfulfilled lookup. The client never signs payments or automatically retries. Check the recipient, price and network before authorizing. Use `ULTRATHINK_API_KEY` or a request-specific `X402_PAYMENT_SIGNATURE`. Choose only one method for a direct lookup. An authenticated client selects full routes even for demo inputs. MCP accepts the API key and never receives a payment signature. Requests carrying authorization require HTTPS. Redirects are disabled.
+
+Supply a signature only to the process performing the intended request. Do not persist it in a shell profile or desktop configuration. Each client permits one attempt, including timeouts and rejections. Starting another process or creating another client resets that local safeguard. The CLI does not manage wallet nonces.
+
+Inspect the returned payment status before acting on paid results.
+
+| Status | Meaning |
+| --- | --- |
+| quote | Public network and price terms. No payment sent. |
+| gateway_reported | The gateway returned a successful receipt with a matching network, amount and correctly formatted transaction ID. Confirm settlement independently with your payment provider. |
+| rejected | The authorization was rejected or settlement failed. Review the failure and payment history before requesting new authorization. |
+| not_settled | The gateway explicitly reported no charge and no settlement. |
+| unknown | The receipt is missing or inconsistent, or settlement is uncertain. Check your payment provider before retrying. |
+
+A signed request can throw an error with code `SETTLEMENT_UNKNOWN` if the transport fails or the response cannot be read. An HTTP 200 without a matching receipt returns `ok=false`. A `feedbackCode`, when present, can help support locate the request. Keep credentials out of source files and support messages. Use `ULTRATHINK_BASE_URL` only with a gateway you trust.
 
 ## License
 

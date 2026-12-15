@@ -1,11 +1,13 @@
+import { paymentResult, readQuote, unknownPayment } from './payment.mjs';
+
 export const DEFAULT_BASE_URL = 'https://api.eurocompliancestudio.com';
 
 export const DEMO_ALLOWLISTS = Object.freeze({
   tickers: new Set(['NVDA', 'AAPL', 'MSFT', 'GOOGL', 'TSLA', '0001045810', '0000320193', '0000789019', '0001652044', '0001318605']),
   predictionQueries: new Set(['bitcoin', 'btc', 'ethereum', 'eth', 'fed', 'ai']),
   tokenAddresses: new Set([
-    'so11111111111111111111111111111111111111112',
-    'epjfwdd5aufqssqem2qn1xzybapc8g4weggkzwytdt1v',
+    'So11111111111111111111111111111111111111112',
+    'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
     '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
     '0x4200000000000000000000000000000000000006',
   ]),
@@ -61,7 +63,7 @@ const SINGLE_RESULT_PATHS = new Set([
 function validRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value) &&
     Object.keys(value).length > 0 && value.ok !== false && value.success !== false &&
-    !value.error && !value.__httpError &&
+    !value.error && !value.__httpError && value.payment_required !== true &&
     (!value.errors || (Array.isArray(value.errors) && value.errors.length === 0));
 }
 
@@ -81,13 +83,58 @@ function validateSuccess(path, response, body) {
   }
 }
 
+function requiredText(value, label) {
+  if (typeof value !== 'string' || !value.trim() || /[\u0000-\u001f\u007f]/.test(value)) {
+    throw new TypeError('Provide a nonempty ' + label + '.');
+  }
+  return value.trim();
+}
+
+function secParams(ticker, limit, maximum) {
+  const t = requiredText(ticker, 'ticker or CIK').toUpperCase();
+  if (!/^[A-Z0-9]+(?:[.-][A-Z0-9]+)*$/.test(t) || t.length > 20 || /^\d{11,}$/.test(t)) {
+    throw new TypeError('Provide a US ticker or CIK.');
+  }
+  if (!Number.isInteger(limit) || limit < 1 || limit > maximum) {
+    throw new RangeError('Use an integer filing limit from 1 through ' + maximum + '.');
+  }
+  return { ticker: t, limit };
+}
+
+function safeSite(value) {
+  let url;
+  try { url = new URL(requiredText(value, 'website URL')); } catch {}
+  if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+    throw new TypeError('Provide an HTTP or HTTPS website URL without user information.');
+  }
+  return value.trim();
+}
+
+function guardedText(text, headers) {
+  if (text && [headers['x-api-key'], headers['payment-signature']].some(v => v && text.includes(v))) {
+    throw new Error('Gateway response withheld because it echoed authentication data.');
+  }
+  return text;
+}
+
 export class UltrathinkClient {
+  #signatureUsed = false;
+
   constructor(options = {}) {
     const env = globalThis.process?.env || {};
     this.baseUrl = (options.baseUrl || env.ULTRATHINK_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, '');
-    this.apiKey = options.apiKey ?? env.ULTRATHINK_API_KEY ?? '';
-    this.paymentSignature = options.paymentSignature ?? env.X402_PAYMENT_SIGNATURE ?? '';
-    this.userAgent = options.userAgent || 'ultrathink-decision-desk/1.1.1';
+    let origin;
+    try { origin = new URL(this.baseUrl); } catch {}
+    if (!origin || !['https:', 'http:'].includes(origin.protocol) ||
+        origin.username || origin.password || origin.search || origin.hash) {
+      throw new TypeError('Provide a valid HTTP or HTTPS gateway URL without credentials or query parameters.');
+    }
+    // Keep the public SDK properties accessible but out of client JSON and ordinary logs.
+    Object.defineProperties(this, {
+      apiKey: { writable: true, value: options.apiKey ?? env.ULTRATHINK_API_KEY ?? '' },
+      paymentSignature: { writable: true, value: options.paymentSignature ?? env.X402_PAYMENT_SIGNATURE ?? '' },
+    });
+    this.userAgent = options.userAgent || 'ultrathink-decision-desk/1.2.0';
     this.fetchImpl = options.fetch || globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? 25000;
     if (!Number.isInteger(this.timeoutMs) || this.timeoutMs <= 0 || this.timeoutMs > 2147483647) {
@@ -95,14 +142,23 @@ export class UltrathinkClient {
     }
   }
 
-  _headers(extra = {}) {
+  _headers(extra = {}, direct = false) {
     const h = {
       accept: 'application/json',
       'user-agent': this.userAgent,
       ...extra,
     };
+    const signed = direct && this.paymentSignature;
+    if (signed && this.apiKey) throw new Error('Choose either an API key or a payment signature.');
+    if ((signed || this.apiKey) && new URL(this.baseUrl).protocol !== 'https:') {
+      throw new Error('Configure an HTTPS gateway before sending authorization.');
+    }
     if (this.apiKey) h['x-api-key'] = this.apiKey;
-    if (this.paymentSignature) h['payment-signature'] = this.paymentSignature;
+    if (signed) {
+      if (this.#signatureUsed) throw new Error('Payment authorization already attempted. Check its status before creating another.');
+      this.#signatureUsed = true;
+      h['payment-signature'] = this.paymentSignature;
+    }
     return h;
   }
 
@@ -112,12 +168,19 @@ export class UltrathinkClient {
       if (v !== undefined && v !== null && String(v) !== '') qs.set(k, String(v));
     }
     const url = `${this.baseUrl}${path}${qs.toString() ? `?${qs.toString()}` : ''}`;
+    const headers = this._headers(extraHeaders, path.startsWith('/v1/x402/'));
+    const signature = headers['payment-signature'];
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     const t0 = performance.now();
     try {
-      const res = await this.fetchImpl(url, { headers: this._headers(extraHeaders), signal: controller.signal });
-      const text = await res.text();
+      let res, text;
+      try {
+        res = await this.fetchImpl(url, { headers, redirect: 'error', signal: controller.signal });
+        text = guardedText(await res.text(), headers);
+      } catch {
+        throw new Error('Gateway request failed or timed out.');
+      }
       const latencyMs = Math.round(performance.now() - t0);
       let body;
       try {
@@ -127,39 +190,74 @@ export class UltrathinkClient {
         body = { raw: text };
       }
       if (res.ok) validateSuccess(path, res, body);
+      const payment = signature ? paymentResult(res, body, signature)
+        : res.status === 402 && !this.apiKey ? readQuote(body, res.headers, this.baseUrl + path) : null;
+      // A signed call is successful only with a matching settlement receipt.
+      // Do not return echoed provider details or unconfirmed data on a payment error.
+      const failedPayment = signature && payment.status !== 'gateway_reported';
+      if (failedPayment) body = { error: payment.message, code: payment.status === 'unknown' ? 'SETTLEMENT_UNKNOWN' : 'PAYMENT_FAILED' };
+      const feedback = res.headers.get('x-feedback-code');
       return {
-        ok: res.ok,
+        ok: res.ok && !failedPayment,
         status: res.status,
         latencyMs,
-        cache: res.headers.get('x-ultrathink-cache') || null,
-        serverTiming: res.headers.get('server-timing') || null,
-        version: res.headers.get('x-ultrathink-version') || null,
+        cache: guardedText(res.headers.get('x-ultrathink-cache'), headers) || null,
+        serverTiming: guardedText(res.headers.get('server-timing'), headers) || null,
+        version: guardedText(res.headers.get('x-ultrathink-version'), headers) || null,
+        ...(payment ? { payment } : {}),
+        ...(/^ut-[a-f0-9]{12}$/.test(feedback) ? { feedbackCode: feedback } : {}),
         data: body?.data?.[0] ?? body,
         raw: body,
       };
+    } catch (err) {
+      if (signature) throw Object.assign(new Error(unknownPayment().message), { code: 'SETTLEMENT_UNKNOWN' });
+      throw err;
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async quote(product, value, options = {}) {
+    // A separate client keeps even ambient credentials off this request.
+    const visitor = new UltrathinkClient({
+      baseUrl: this.baseUrl, fetch: this.fetchImpl, timeoutMs: this.timeoutMs,
+      apiKey: '', paymentSignature: '', userAgent: this.userAgent,
+    });
+    const full = { ...options, forcePaid: true };
+    let reply;
+    switch (product) {
+      case 'equity-dd': reply = await visitor.equityDD(value, full); break;
+      case 'insider-trades': reply = await visitor.insiderTrades(value, full); break;
+      case 'prediction-edge': reply = await visitor.predictionEdge(value, full); break;
+      case 'token-verdict': reply = await visitor.tokenVerdict(value, options.chain, full); break;
+      case 'company-compliance-dd': reply = await visitor.companyComplianceDD(value, full); break;
+      case 'web-extract': reply = await visitor.webExtract(value, full); break;
+      default: throw new TypeError('Unknown quote product. Use a published x402 endpoint name.');
+    }
+    if (reply.status !== 402 || reply.payment?.status !== 'quote') {
+      throw new Error('No valid x402 quote received (HTTP ' + reply.status + '). No payment was submitted.');
+    }
+    return { product, status: 'quote', offers: reply.payment.offers };
   }
 
   _preferDemo(isAllowed) {
     return Boolean(isAllowed && !this.apiKey && !this.paymentSignature);
   }
 
-  async equityDD(ticker, { limit = 6, forcePaid = false } = {}) {
-    const t = String(ticker || '').trim().toUpperCase();
-    const path = !forcePaid && this._preferDemo(DEMO_ALLOWLISTS.tickers.has(t))
+  async equityDD(ticker, { limit = 5, forcePaid = false } = {}) {
+    const { ticker: t } = secParams(ticker, limit, 8);
+    const path = !forcePaid && this._preferDemo(DEMO_ALLOWLISTS.tickers.has(t.replace(/-USD$/, '')))
       ? '/v1/demo/equity-dd'
       : '/v1/x402/equity-dd';
     return this._get(path, { ticker: t, limit });
   }
 
   async insiderTrades(ticker, { limit = 10 } = {}) {
-    return this._get('/v1/x402/insider-trades', { ticker: String(ticker || '').trim().toUpperCase(), limit });
+    return this._get('/v1/x402/insider-trades', secParams(ticker, limit, 10));
   }
 
   async predictionEdge(query, { forcePaid = false } = {}) {
-    const q = String(query || '').trim();
+    const q = requiredText(query, 'market topic');
     const path = !forcePaid && this._preferDemo(DEMO_ALLOWLISTS.predictionQueries.has(q.toLowerCase()))
       ? '/v1/demo/prediction-edge'
       : '/v1/x402/prediction-edge';
@@ -167,9 +265,16 @@ export class UltrathinkClient {
   }
 
   async tokenVerdict(address, chain = '', { forcePaid = false } = {}) {
-    const addr = String(address || '').trim();
-    const resolvedChain = chain || (addr.startsWith('0x') ? 'base' : 'solana');
-    const path = !forcePaid && this._preferDemo(DEMO_ALLOWLISTS.tokenAddresses.has(addr.toLowerCase()))
+    const addr = requiredText(address, 'token address');
+    const evm = addr.startsWith('0x');
+    const resolvedChain = chain ? requiredText(chain, 'chain').toLowerCase() : (evm ? 'base' : 'solana');
+    const chains = evm ? ['base','8453','ethereum','eth','1','arbitrum','42161','polygon','137','bsc','56'] : ['sol','solana'];
+    if (!chains.includes(resolvedChain) || !(evm ? /^0x[a-f0-9]{40}$/i : /^[1-9A-HJ-NP-Za-km-z]{32,44}$/).test(addr)) {
+      throw new TypeError('Provide a token address and matching supported chain.');
+    }
+    const allowed = (!evm || ['base','8453'].includes(resolvedChain)) &&
+      DEMO_ALLOWLISTS.tokenAddresses.has(evm ? addr.toLowerCase() : addr);
+    const path = !forcePaid && this._preferDemo(allowed)
       ? '/v1/demo/token-verdict'
       : '/v1/x402/token-verdict';
     return this._get(path, { address: addr, chain: resolvedChain });
@@ -180,7 +285,7 @@ export class UltrathinkClient {
     const c = String(company || '').trim();
     const cc = String(country || '').trim().toUpperCase();
     const vat = vatQuery(options, cc);
-    const site = String(domain || '').trim();
+    const site = domain ? safeSite(domain) : '';
     if (!c && !site && !vat.vat_number) throw new TypeError('Provide a company, website or VAT number.');
     const allowed = !vat.vat_number && DEMO_ALLOWLISTS.companies.has(c.toLowerCase()) &&
       (!site || isDemoWebUrl(site, true));
@@ -191,8 +296,11 @@ export class UltrathinkClient {
   }
 
   async webExtract(url, { maxChars = 12000, forcePaid = false } = {}) {
-    const u = String(url || '').trim();
-    const path = !forcePaid && this._preferDemo(isDemoWebUrl(u))
+    const u = safeSite(url);
+    if (!Number.isInteger(maxChars) || maxChars < 500 || maxChars > 50000) {
+      throw new RangeError('Use an integer maxChars from 500 through 50000.');
+    }
+    const path = !forcePaid && this._preferDemo(maxChars <= 12000 && isDemoWebUrl(u))
       ? '/v1/demo/web-extract'
       : '/v1/x402/web-extract';
     return this._get(path, { url: u, max_chars: maxChars });
@@ -202,13 +310,14 @@ export class UltrathinkClient {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      const res = await this.fetchImpl(`${this.baseUrl}/mcp`, {
-        method: 'POST',
-        headers: this._headers({ 'content-type': 'application/json' }),
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-      const text = await res.text();
+      const headers = this._headers({ 'content-type': 'application/json' });
+      let res, text;
+      try {
+        res = await this.fetchImpl(this.baseUrl + '/mcp', {
+          method: 'POST', headers, redirect: 'error', body: JSON.stringify(payload), signal: controller.signal,
+        });
+        text = guardedText(await res.text(), headers);
+      } catch { throw new Error('MCP request failed or timed out.'); }
       if (!res.ok) throw new Error('MCP request failed with HTTP ' + res.status + '.');
       if (res.status === 206 || res.headers.get('content-range')) throw new Error('MCP response was incomplete.');
       if (!text.trim() && payload?.id === undefined) return null;

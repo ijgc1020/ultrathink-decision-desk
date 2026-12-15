@@ -32,12 +32,15 @@ function parseCompanyArgs(values) {
 
 function printHelp() {
   console.log(`
-Ultrathink Agent Decision Desk CLI & MCP Bridge (v1.1.1)
+Ultrathink Agent Decision Desk CLI & MCP Bridge (v1.2.0)
 Edge Gateway: https://api.eurocompliancestudio.com
 
 USAGE:
   ultrathink-decision-desk                  Start stdio MCP bridge (41 tools for Claude/Cursor/Windsurf)
   ultrathink-decision-desk mcp              Start stdio MCP bridge explicitly
+  ultrathink-decision-desk quote insider-trades NVDA --json   Check USDC offers without credentials
+  Quote products: insider-trades, equity-dd, prediction-edge, token-verdict, company-compliance-dd, web-extract
+  ultrathink-decision-desk insider-trades <TICKER>  Full SEC filings route
   ultrathink-decision-desk equity <TICKER>  SEC XBRL fundamentals + Form 4 insiders (Free: NVDA AAPL MSFT GOOGL TSLA)
   ultrathink-decision-desk prediction <Q>   Polymarket CLOB depth + 5-tier slippage + indicative Kalshi comparison (Free: bitcoin eth fed ai)
   ultrathink-decision-desk token <ADDR> [chain]  Token risk indicators (Free: SOL, USDC, WETH)
@@ -51,18 +54,24 @@ FLAGS & ENV:
   --json                                    Print the structured response as JSON
   --free                                    Ignore configured API and payment headers
   ULTRATHINK_API_KEY                        Optional gateway API key
-  X402_PAYMENT_SIGNATURE                    Optional x402 v2 Base/Solana USDC payment signature
+  X402_PAYMENT_SIGNATURE                    One direct x402 request only. Do not persist or combine with a key.
   ULTRATHINK_BASE_URL                       Override gateway URL (default https://api.eurocompliancestudio.com)
 `.trim());
 }
 
-const options = free || cmd === 'bench' ? { apiKey: '', paymentSignature: '' } : {};
+function printOffers(payment) {
+  console.log('Quote only. No payment was submitted.');
+  for (const offer of payment.offers) {
+    console.log('  ' + offer.amountUsdc + ' USDC on ' + offer.network + ' to ' + offer.payTo);
+  }
+}
+
+const options = free || cmd === 'bench' || cmd === 'quote' ? { apiKey: '', paymentSignature: '' } : {};
 if (!cmd || cmd === 'mcp') {
   startMcpStdioBridge(options);
 } else if (cmd === '--help' || cmd === '-h' || cmd === 'help') {
   printHelp();
 } else {
-  const client = new UltrathinkClient(options);
   const render = (res, label) => {
     if (!res.ok) process.exitCode = 1;
     if (asJson) {
@@ -70,19 +79,49 @@ if (!cmd || cmd === 'mcp') {
       return;
     }
     console.log(`\n[${label}] HTTP ${res.status} | ${res.latencyMs}ms | cache=${res.cache || 'n/a'} | timing=${res.serverTiming || 'n/a'}`);
-    if (res.status === 402) {
-      console.log('Payment Required (x402 v2 micropayment):');
-      for (const opt of res.raw?.accepts || []) {
-        console.log(`  - ${opt.network} (${opt.scheme}): ${opt.maxAmountRequired || opt.amount} atomic USDC -> ${opt.payTo}`);
-      }
-      console.log('Tip: Try a Free Sandbox flagship asset or set X402_PAYMENT_SIGNATURE / ULTRATHINK_API_KEY.');
+    if (res.payment?.status === 'quote') {
+      printOffers(res.payment);
+      return;
+    }
+    if (res.payment?.status === 'gateway_reported') {
+      console.log('Gateway reported ' + res.payment.amountUsdc + ' USDC on ' + res.payment.network +
+        '. Transaction ' + res.payment.transaction);
+    } else if (res.payment?.message) {
+      console.error(res.payment.message);
+      return;
+    } else if (res.status === 402) {
+      console.error('No valid payment quote. Check the requested product and access method.');
       return;
     }
     console.log(JSON.stringify(res.data, null, 2));
   };
 
   try {
-    if (cmd === 'equity') {
+    const client = new UltrathinkClient(options);
+    const maxArgs = new Map([['equity', 1], ['insider-trades', 1], ['token', 2], ['prediction', 1], ['web', 1]]);
+    if (maxArgs.has(cmd) && (cleanArgs.length - 1 > maxArgs.get(cmd) ||
+        cleanArgs.slice(1).some(arg => !arg.trim() || arg.startsWith('--')))) {
+      throw new Error('Check command arguments. Quote multiword inputs as one value.');
+    }
+    if (client.paymentSignature && (maxArgs.has(cmd) || cmd === 'compliance') && cleanArgs.length < 2) {
+      throw new Error('Specify the intended input before using a payment authorization.');
+    }
+    if (cmd === 'quote') {
+      const [, product, value, modifier] = cleanArgs;
+      let params = {}, target = value;
+      if (product === 'company-compliance-dd' && cleanArgs.length > 2) {
+        const parsed = parseCompanyArgs(cleanArgs.slice(2));
+        params = parsed.options;
+        target = parsed.company;
+      } else if (!value?.trim() || value.startsWith('--') || cleanArgs.length > (product === 'token-verdict' ? 4 : 3)) {
+        throw new Error('Usage: quote <product> <value> [chain or country] [--json]');
+      } else if (product === 'token-verdict') params.chain = modifier;
+      const quote = await client.quote(product, target, params);
+      if (asJson) console.log(JSON.stringify(quote, null, 2));
+      else printOffers(quote);
+    } else if (cmd === 'insider-trades') {
+      render(await client.insiderTrades(cleanArgs[1]), 'insider-trades');
+    } else if (cmd === 'equity') {
       const ticker = cleanArgs[1] || 'NVDA';
       render(await client.equityDD(ticker), `equity-dd ${ticker.toUpperCase()}`);
     } else if (cmd === 'prediction') {
@@ -137,12 +176,13 @@ if (!cmd || cmd === 'mcp') {
       if (asJson) console.log(JSON.stringify(rows, null, 2));
       else console.table(rows);
     } else {
-      console.error(`Unknown command: ${cmd}`);
+      console.error('Unknown command.');
       printHelp();
       process.exitCode = 1;
     }
   } catch (err) {
-    console.error(`Error: ${err?.message || String(err)}`);
+    if (asJson) console.log(JSON.stringify({ ok: false, code: err?.code || 'REQUEST_FAILED', error: err.message }));
+    else console.error('Error: ' + err.message);
     process.exitCode = 1;
   }
 }

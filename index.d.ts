@@ -6,7 +6,7 @@ export interface DeskFetchResponse {
   text(): Promise<string>;
 }
 export type DeskFetch = typeof globalThis extends { fetch: infer F } ? F : (
-  (url: string, init: { method?: string; body?: string; headers: Record<string, string>; signal: unknown }) => Promise<DeskFetchResponse>
+  (url: string, init: { method?: string; redirect?: 'error'; body?: string; headers: Record<string, string>; signal: unknown }) => Promise<DeskFetchResponse>
 );
 
 export interface DeskInput {
@@ -53,6 +53,24 @@ export interface UltrathinkClientOptions {
   timeoutMs?: number;
 }
 
+export type QuoteProduct = 'equity-dd' | 'insider-trades' | 'prediction-edge' | 'token-verdict' | 'company-compliance-dd' | 'web-extract';
+export interface PriceOffer {
+  network: string;
+  asset: string;
+  payTo: string;
+  amountAtomic: string;
+  amountUsdc: string;
+}
+export interface PriceQuote {
+  product: QuoteProduct;
+  status: 'quote';
+  offers: PriceOffer[];
+}
+export type PaymentResult =
+  | { status: 'quote'; offers: PriceOffer[] }
+  | { status: 'gateway_reported'; network: string; transaction: string; amountUsdc: string }
+  | { status: 'rejected' | 'not_settled' | 'unknown'; message: string };
+
 export interface UltrathinkResponse<T = any> {
   ok: boolean;
   status: number;
@@ -62,6 +80,8 @@ export interface UltrathinkResponse<T = any> {
   version: string | null;
   data: T;
   raw: any;
+  payment?: PaymentResult;
+  feedbackCode?: string;
 }
 
 export declare class UltrathinkClient {
@@ -69,6 +89,9 @@ export declare class UltrathinkClient {
   apiKey: string;
   paymentSignature: string;
   constructor(options?: UltrathinkClientOptions);
+  quote(product: QuoteProduct, value: string, options?: Omit<CompanyLookupOptions, 'forcePaid'> & {
+    limit?: number; chain?: string; maxChars?: number;
+  }): Promise<PriceQuote>;
   equityDD(ticker: string, opts?: { limit?: number; forcePaid?: boolean }): Promise<UltrathinkResponse>;
   insiderTrades(ticker: string, opts?: { limit?: number }): Promise<UltrathinkResponse>;
   predictionEdge(query: string, opts?: { forcePaid?: boolean }): Promise<UltrathinkResponse>;

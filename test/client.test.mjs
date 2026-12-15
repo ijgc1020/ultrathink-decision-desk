@@ -32,10 +32,13 @@ test('UltrathinkClient routes flagship assets to /v1/demo/* and custom assets to
   assert(seen[4].url.includes('/v1/demo/token-verdict'));
 
   // Rejects userinfo URL confusion for demo web-extract
-  await client.webExtract('https://eurocompliancestudio.com@evil.com/');
+  await assert.rejects(client.webExtract('https://eurocompliancestudio.com@evil.com/'), TypeError);
+  assert.equal(seen.length, 5);
+  await client.webExtract('https://public.example.org/');
   assert(seen[5].url.includes('/v1/x402/web-extract'));
 
   await client.webExtract('https://eurocompliancestudio.com/');
+  assert.equal(new URL(seen.find(x => x.url.includes('/v1/demo/equity-dd')).url).searchParams.get('limit'),'5');
   assert(seen[6].url.includes('/v1/demo/web-extract'));
 });
 
@@ -60,7 +63,7 @@ test('startMcpStdioBridge forwards JSON-RPC requests and ignores notifications',
       headers: { 'content-type': 'application/json' },
     });
   };
-  const client = new UltrathinkClient({ fetch: mockFetch });
+  const client = new UltrathinkClient({ fetch: mockFetch, apiKey: '', paymentSignature: '' });
   const rl = startMcpStdioBridge({ client, input, output, stderr });
 
   const chunks = [];
