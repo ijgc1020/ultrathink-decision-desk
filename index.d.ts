@@ -2,11 +2,13 @@
 export interface DeskFetchResponse {
   readonly ok: boolean;
   readonly status: number;
+  readonly redirected?: boolean;
+  readonly url?: string;
   readonly headers: { get(name: string): string | null };
   text(): Promise<string>;
 }
 export type DeskFetch = typeof globalThis extends { fetch: infer F } ? F : (
-  (url: string, init: { method?: string; redirect?: 'error'; body?: string; headers: Record<string, string>; signal: unknown }) => Promise<DeskFetchResponse>
+  (url: string, init: { method?: string; redirect?: 'error'; credentials?: 'omit'; referrerPolicy?: 'no-referrer'; body?: string; headers: Record<string, string>; signal: unknown }) => Promise<DeskFetchResponse>
 );
 
 export interface DeskInput {
@@ -84,11 +86,44 @@ export interface UltrathinkResponse<T = any> {
   feedbackCode?: string;
 }
 
+export interface ActorListing {
+  id: string;
+  slug: string;
+  title: string;
+  category: string;
+  summary: string;
+  required: string[];
+  inputs: string[];
+  keywords: string[];
+  build: string;
+  /** USD per start event, or null when no separate start event was listed. */
+  start_usd: number | null;
+  event: string;
+  event_usd: number;
+  rate_basis: 'FREE' | 'flat';
+  store: string;
+  openapi: string;
+  mcp_server: string;
+}
+export interface ActorDirectory {
+  schema_version: 1;
+  publisher: 'ultrathink-labs';
+  as_of: string;
+  pricing: string;
+  directory: string;
+  self: string;
+  /** Number of local search matches. */
+  count: number;
+  actors: ActorListing[];
+}
+
 export declare class UltrathinkClient {
   baseUrl: string;
   apiKey: string;
   paymentSignature: string;
   constructor(options?: UltrathinkClientOptions);
+  /** Fetch public listings anonymously and filter locally. Never starts an Actor. */
+  listActors(query?: string): Promise<ActorDirectory>;
   quote(product: QuoteProduct, value: string, options?: Omit<CompanyLookupOptions, 'forcePaid'> & {
     limit?: number; chain?: string; maxChars?: number;
   }): Promise<PriceQuote>;

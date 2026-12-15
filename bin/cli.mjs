@@ -32,12 +32,13 @@ function parseCompanyArgs(values) {
 
 function printHelp() {
   console.log(`
-Ultrathink Agent Decision Desk CLI & MCP Bridge (v1.2.0)
+Ultrathink Agent Decision Desk CLI & MCP Bridge (v1.3.0)
 Edge Gateway: https://api.eurocompliancestudio.com
 
 USAGE:
   ultrathink-decision-desk                  Start stdio MCP bridge (41 tools for Claude/Cursor/Windsurf)
   ultrathink-decision-desk mcp              Start stdio MCP bridge explicitly
+  ultrathink-decision-desk actors [words]   Search Apify listings locally for free. Starts no runs.
   ultrathink-decision-desk quote insider-trades NVDA --json   Check USDC offers without credentials
   Quote products: insider-trades, equity-dd, prediction-edge, token-verdict, company-compliance-dd, web-extract
   ultrathink-decision-desk insider-trades <TICKER>  Full SEC filings route
@@ -66,7 +67,26 @@ function printOffers(payment) {
   }
 }
 
-const options = free || cmd === 'bench' || cmd === 'quote' ? { apiKey: '', paymentSignature: '' } : {};
+function printActors(result) {
+  console.log(result.count + ' matching Apify Actor' + (result.count === 1 ? '' : 's') + ' · ' + result.as_of + ' UTC');
+  if (!result.count) {
+    console.log('Try fewer words or run actors without a search.');
+    return;
+  }
+  console.log(result.pricing);
+  for (const a of result.actors) {
+    console.log('\n' + a.title + ' · ' + a.id);
+    console.log('  ' + (a.rate_basis === 'FREE' ? 'Apify FREE plan' : 'Flat rate') + ' · $' + a.event_usd + ' per ' + a.event +
+      (a.start_usd === null ? '' : ' + $' + a.start_usd + ' per start event'));
+    if (result.count <= 5) {
+      console.log('  ' + a.summary);
+      if (a.required.length) console.log('  Required fields  ' + a.required.join(', '));
+      console.log('  ' + a.store);
+    }
+  }
+}
+
+const options = free || ['bench', 'quote', 'actors'].includes(cmd) ? { apiKey: '', paymentSignature: '' } : {};
 if (!cmd || cmd === 'mcp') {
   startMcpStdioBridge(options);
 } else if (cmd === '--help' || cmd === '-h' || cmd === 'help') {
@@ -106,7 +126,13 @@ if (!cmd || cmd === 'mcp') {
     if (client.paymentSignature && (maxArgs.has(cmd) || cmd === 'compliance') && cleanArgs.length < 2) {
       throw new Error('Specify the intended input before using a payment authorization.');
     }
-    if (cmd === 'quote') {
+    if (cmd === 'actors') {
+      const words = cleanArgs.slice(1);
+      if (words.some(w => w.startsWith('-'))) throw new Error('Usage: actors [search words] [--json]');
+      const result = await client.listActors(words.join(' '));
+      if (asJson) console.log(JSON.stringify(result, null, 2));
+      else printActors(result);
+    } else if (cmd === 'quote') {
       const [, product, value, modifier] = cleanArgs;
       let params = {}, target = value;
       if (product === 'company-compliance-dd' && cleanArgs.length > 2) {

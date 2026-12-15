@@ -1,4 +1,5 @@
 import { paymentResult, readQuote, unknownPayment } from './payment.mjs';
+import { listActors } from './actors.mjs';
 
 export const DEFAULT_BASE_URL = 'https://api.eurocompliancestudio.com';
 
@@ -134,7 +135,7 @@ export class UltrathinkClient {
       apiKey: { writable: true, value: options.apiKey ?? env.ULTRATHINK_API_KEY ?? '' },
       paymentSignature: { writable: true, value: options.paymentSignature ?? env.X402_PAYMENT_SIGNATURE ?? '' },
     });
-    this.userAgent = options.userAgent || 'ultrathink-decision-desk/1.2.0';
+    this.userAgent = options.userAgent || 'ultrathink-decision-desk/1.3.0';
     this.fetchImpl = options.fetch || globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? 25000;
     if (!Number.isInteger(this.timeoutMs) || this.timeoutMs <= 0 || this.timeoutMs > 2147483647) {
@@ -215,6 +216,10 @@ export class UltrathinkClient {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  listActors(query = '') {
+    return listActors(this, query);
   }
 
   async quote(product, value, options = {}) {

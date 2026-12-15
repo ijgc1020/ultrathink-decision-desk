@@ -13,6 +13,7 @@ npx -y github:ijgc1020/ultrathink-decision-desk token So111111111111111111111111
 npx -y github:ijgc1020/ultrathink-decision-desk compliance Mistral FR --free
 npx -y github:ijgc1020/ultrathink-decision-desk web https://example.com --free
 npx -y github:ijgc1020/ultrathink-decision-desk tools --free
+npx -y github:ijgc1020/ultrathink-decision-desk actors SEC Form 4 --json
 npx -y github:ijgc1020/ultrathink-decision-desk bench
 ```
 
@@ -25,6 +26,14 @@ Add `--json` for machine-readable results. HTTP errors produce a nonzero exit co
 | `token` | Available liquidity, holder, contract and tax indicators. Check source coverage for the chosen chain. |
 | `compliance` | Company registry matches, source status and applicable French notice checks. A registry match alone does not establish identity or financial standing. |
 | `web` | Extracted Markdown, headings, Open Graph metadata and a token estimate. |
+
+## Find an Apify Actor
+
+Run `actors` to list the directory, or add search words in any order. Try `actors EU VAT`, `actors secUserAgent` or `actors ultrathink-labs/sec-edgar-insider-clusters`. The SDK returns the same data with `await desk.listActors('SEC Form 4')`. A valid search with no matches returns an empty `actors` array and `count: 0`.
+
+Each search gets the complete `/actors.json` snapshot from your configured gateway. Search terms stay local. The request omits cookies, API keys and payment signatures. Viewing the directory is free and starts no Actor runs.
+
+Check `as_of` for the UTC snapshot date. The `FREE` plan can charge per event. A flat rate applies across plans. A null `start_usd` means no separate start event was listed. Check the linked Store price, OpenAPI inputs and spending limit before authorizing a run.
 
 ## Install the SDK
 
