@@ -1,6 +1,6 @@
 {
   "name": "ultrathink-decision-desk",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Zero-config MCP bridge, CLI & SDK for Ultrathink Agent Decision Desk (SEC XBRL/Form 4, Polymarket and Kalshi quotes, token risk indicators, registry and VAT checks, web-to-markdown, x402 Base/Solana USDC)",
   "type": "module",
   "main": "./index.mjs",
@@ -54,7 +54,7 @@
     "type": "git",
     "url": "git+https://github.com/ijgc1020/ultrathink-decision-desk.git"
   },
-  "homepage": "https://api.eurocompliancestudio.com/benchmarks",
+  "homepage": "https://eurocompliancestudio.com/benchmarks",
   "bugs": {
     "url": "https://github.com/ijgc1020/ultrathink-decision-desk/issues"
   }

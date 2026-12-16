@@ -42,14 +42,17 @@ test('UltrathinkClient routes flagship assets to /v1/demo/* and custom assets to
   assert(seen[6].url.includes('/v1/demo/web-extract'));
 });
 
-test('createOpenAITools exposes 5 schemas and dispatches cleanly', async () => {
+test('createOpenAITools exposes 6 schemas and dispatches cleanly', async () => {
   const mockFetch = async (url) => new Response(JSON.stringify({ ok: true, data: [{ url }] }), { status: 200 });
   const client = new UltrathinkClient({ fetch: mockFetch, apiKey: '', paymentSignature: '' });
   const { tools, execute } = createOpenAITools(client);
-  assert.equal(tools.length, 5);
+  assert.equal(tools.length, 6);
   const res = await execute('company_compliance_dd', { company: 'Mistral', country: 'FR' });
   assert.equal(res.status, 200);
   assert(res.data.url.includes('/v1/demo/company-compliance-dd'));
+  const ins = await execute('insider_trades', { ticker: 'AAPL', limit: 5 });
+  assert.equal(ins.status, 200);
+  assert(ins.data.url.includes('/v1/x402/insider-trades'));
 });
 
 test('startMcpStdioBridge forwards JSON-RPC requests and ignores notifications', async () => {

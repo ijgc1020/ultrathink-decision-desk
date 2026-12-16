@@ -399,9 +399,10 @@ export class UltrathinkClient {
   }
 
   async callTool(name, args = {}) {
+    this._rpcSeq = (this._rpcSeq || 1) + 1;
     return this.mcpRequest({
       jsonrpc: '2.0',
-      id: Date.now(),
+      id: this._rpcSeq,
       method: 'tools/call',
       params: { name, arguments: args },
     });
@@ -420,6 +421,24 @@ export function createOpenAITools(client = new UltrathinkClient()) {
           properties: {
             ticker: { type: 'string', description: 'US public stock ticker or CIK' },
             limit: { type: 'integer', minimum: 1, maximum: 8, default: 5 },
+            transaction_type: { type: 'string', description: 'Code P includes private purchases. Use a single code or label.' },
+            form_type: { type: 'string', enum: ['4','4/A','5','5/A'] },
+          },
+          additionalProperties: false,
+          required: ['ticker'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'insider_trades',
+        description: 'SEC Form 4/5 insider transaction clusters and open-market/private buys for a US ticker or CIK.',
+        parameters: {
+          type: 'object',
+          properties: {
+            ticker: { type: 'string', description: 'US public stock ticker or CIK' },
+            limit: { type: 'integer', minimum: 1, maximum: 10, default: 10 },
             transaction_type: { type: 'string', description: 'Code P includes private purchases. Use a single code or label.' },
             form_type: { type: 'string', enum: ['4','4/A','5','5/A'] },
           },
@@ -451,7 +470,7 @@ export function createOpenAITools(client = new UltrathinkClient()) {
           type: 'object',
           properties: {
             address: { type: 'string', description: 'Token mint or 0x contract address' },
-            chain: { type: 'string', description: 'Chain name: solana, base, ethereum, arbitrum, bsc' },
+            chain: { type: 'string', description: 'Chain name: solana, base, ethereum, arbitrum, polygon, bsc' },
           },
           required: ['address'],
         },
@@ -471,7 +490,6 @@ export function createOpenAITools(client = new UltrathinkClient()) {
             vat_number: { type: 'string', description: 'VAT number for VIES lookup on the full route.' },
             domain: { type: 'string', description: 'Optional public website URL.' },
           },
-          required: ['company'],
         },
       },
     },
@@ -482,7 +500,10 @@ export function createOpenAITools(client = new UltrathinkClient()) {
         description: 'Fast clean HTML-to-Markdown extraction with OpenGraph metadata, H1-H3 outline, and token estimate.',
         parameters: {
           type: 'object',
-          properties: { url: { type: 'string', description: 'Public https:// URL to extract' } },
+          properties: {
+            url: { type: 'string', description: 'Public https:// URL to extract' },
+            max_chars: { type: 'integer', minimum: 500, maximum: 50000, default: 12000 },
+          },
           required: ['url'],
         },
       },
@@ -495,17 +516,21 @@ export function createOpenAITools(client = new UltrathinkClient()) {
         const {ticker, ...filters} = args;
         return client.equityDD(ticker, filters);
       }
+      case 'insider_trades': {
+        const {ticker, ...filters} = args;
+        return client.insiderTrades(ticker, filters);
+      }
       case 'prediction_market_edge':
         return client.predictionEdge(args.query);
       case 'token_safety_verdict':
         return client.tokenVerdict(args.address, args.chain);
       case 'company_compliance_dd':
-        return client.companyComplianceDD(args.company, {
+        return client.companyComplianceDD(args.company || '', {
           country: args.country, domain: args.domain, vatCountry: args.vat_country ?? args.vatCountry,
           vatNumber: args.vat_number ?? args.vatNumber, vat: args.vat,
         });
       case 'web_extract_markdown':
-        return client.webExtract(args.url);
+        return client.webExtract(args.url, { maxChars: args.max_chars ?? args.maxChars });
       default:
         throw new Error(`Unknown Ultrathink tool: ${name}`);
     }

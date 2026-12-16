@@ -242,14 +242,13 @@ if (!cmd || cmd === 'mcp') {
         ['company-compliance (Mistral)', () => client.companyComplianceDD('Mistral', { country: 'FR' })],
         ['web-extract (homepage)', () => client.webExtract('https://eurocompliancestudio.com')],
       ];
-      const rows = [];
-      for (const [name, fn] of probes) {
+      const rows = await Promise.all(probes.map(async ([name, fn]) => {
         const r1 = await fn();
         const r2 = await fn();
         const r3 = await fn();
         const samples = [r1, r2, r3];
         if (samples.some(r => !r.ok)) process.exitCode = 1;
-        rows.push({
+        return {
           endpoint: name,
           status: r3.status,
           statuses: samples.map(r => r.status).join(' -> '),
@@ -258,8 +257,8 @@ if (!cmd || cmd === 'mcp') {
           run2_ms: r2.latencyMs,
           run3_ms: r3.latencyMs,
           caches: `${r1.cache || '-'} -> ${r2.cache || '-'} -> ${r3.cache || '-'}`,
-        });
-      }
+        };
+      }));
       if (asJson) console.log(JSON.stringify(rows, null, 2));
       else console.table(rows);
     } else {
