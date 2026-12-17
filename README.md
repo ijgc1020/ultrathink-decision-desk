@@ -4,11 +4,11 @@ A Node.js 18+ command line, JavaScript client with TypeScript declarations, and 
 
 ## Check a result before using it
 
-A filing lookup, its price quote and a payment receipt answer different questions. Start with a free result. The following commands require Node.js, npm and Git. Run them in a terminal that supports pipes.
+A filing lookup, its price quote and a payment receipt answer different questions. Start with a free result. The following commands require Node.js and npm. Run them in a terminal that supports pipes.
 
 ```sh
-npx -y github:ijgc1020/ultrathink-decision-desk equity NVDA --free --json | npx -y github:ijgc1020/ultrathink-decision-desk verify --json
-npx -y github:ijgc1020/ultrathink-decision-desk quote insider-trades NVDA --form-type 4 --transaction-type P --limit 5 --json
+npx -y ultrathink-decision-desk equity NVDA --free --json | npx -y ultrathink-decision-desk verify --json
+npx -y ultrathink-decision-desk quote insider-trades NVDA --form-type 4 --transaction-type P --limit 5 --json
 ```
 
 Once the CLI is installed, `verify` and `trades-csv` work offline. Pipe one gateway result or one successful Desk JSON response to stdin in UTF-8, up to 8 MiB. Both commands reject duplicate JSON keys and check SHA-256 over the compact record in its original key order. Whitespace outside strings may change. Keep the original file and avoid sorting its keys. Anyone able to replace the record can recompute its checksum. A matching digest cannot prove origin, freshness, accuracy or settlement.
@@ -44,17 +44,17 @@ await writeFile('nvda.csv', csv);
 
 ## Try the public examples
 
-Run these from a terminal with Node.js, npm and Git. The examples use the GitHub repository. The `--free` flag disables the API and payment headers even if you have configured credentials.
+Run these from a terminal with Node.js and npm. The `--free` flag disables the API and payment headers even if you have configured credentials.
 
 ```sh
-npx -y github:ijgc1020/ultrathink-decision-desk equity NVDA --free
-npx -y github:ijgc1020/ultrathink-decision-desk prediction bitcoin --free
-npx -y github:ijgc1020/ultrathink-decision-desk token So11111111111111111111111111111111111111112 solana --free
-npx -y github:ijgc1020/ultrathink-decision-desk compliance Mistral FR --free
-npx -y github:ijgc1020/ultrathink-decision-desk web https://example.com --free
-npx -y github:ijgc1020/ultrathink-decision-desk tools --free
-npx -y github:ijgc1020/ultrathink-decision-desk actors SEC Form 4 --json
-npx -y github:ijgc1020/ultrathink-decision-desk bench
+npx -y ultrathink-decision-desk equity NVDA --free
+npx -y ultrathink-decision-desk prediction bitcoin --free
+npx -y ultrathink-decision-desk token So11111111111111111111111111111111111111112 solana --free
+npx -y ultrathink-decision-desk compliance Mistral FR --free
+npx -y ultrathink-decision-desk web https://example.com --free
+npx -y ultrathink-decision-desk tools --free
+npx -y ultrathink-decision-desk actors SEC Form 4 --json
+npx -y ultrathink-decision-desk bench
 ```
 
 Add `--json` for machine-readable results. HTTP errors produce a nonzero exit code. The benchmark always omits credentials. It makes three requests to each of five demos and records response status, elapsed time through body download, and observed cache labels. A first request can already be cached.
@@ -78,7 +78,7 @@ Check `as_of` for the UTC snapshot date. The `FREE` plan can charge per event. A
 ## Install the SDK
 
 ```sh
-npm install github:ijgc1020/ultrathink-decision-desk
+npm install ultrathink-decision-desk
 ```
 
 Save this as `example.mjs` and run `node example.mjs`. Empty credential options keep the request on the public demo.
@@ -108,7 +108,7 @@ Add this server to the client's MCP configuration. The bridge reads newline-deli
   "mcpServers": {
     "ultrathink-decision-desk": {
       "command": "npx",
-      "args": ["-y", "github:ijgc1020/ultrathink-decision-desk", "mcp", "--free"]
+      "args": ["-y", "ultrathink-decision-desk", "mcp", "--free"]
     }
   }
 }
