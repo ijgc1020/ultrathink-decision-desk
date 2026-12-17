@@ -1,6 +1,10 @@
 # Ultrathink Decision Desk
 
+[![ijgc1020/ultrathink-decision-desk MCP server](https://glama.ai/mcp/servers/ijgc1020/ultrathink-decision-desk/badges/score.svg)](https://glama.ai/mcp/servers/ijgc1020/ultrathink-decision-desk) [![npm version](https://img.shields.io/npm/v/ultrathink-decision-desk.svg)](https://www.npmjs.com/package/ultrathink-decision-desk)
+
 A Node.js 18+ command line, JavaScript client with TypeScript declarations, and local stdio bridge for the [Ultrathink gateway](https://eurocompliancestudio.com/benchmarks). There are no runtime package dependencies.
+
+Browse the tools, check the quality score, or test online with [MCP Inspector](https://glama.ai/mcp/inspector) on the [Glama MCP server listing](https://glama.ai/mcp/servers/ijgc1020/ultrathink-decision-desk).
 
 ## Check a result before using it
 
