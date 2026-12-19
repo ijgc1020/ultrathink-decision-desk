@@ -1,0 +1,143 @@
+name: Verify and publish ultrathink-decision-desk
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish_npm:
+        description: Publish this existing release tag to npm using OIDC trusted publishing
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['20', '22', '24']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          package-manager-cache: false
+      - name: Validate package hygiene, zero deps, LF CLI and userAgent parity
+        run: |
+          node --input-type=module <<'EOF'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          import { UltrathinkClient } from './index.mjs';
+
+          const pkg = JSON.parse(fs.readFileSync('./package.json', 'utf8'));
+          assert.equal(pkg.name, 'ultrathink-decision-desk');
+          assert.deepEqual(Object.keys(pkg.dependencies || {}), []);
+          const cli = fs.readFileSync('./bin/cli.mjs', 'utf8');
+          assert.ok(cli.startsWith('#!/usr/bin/env node\n'), 'bin/cli.mjs must start with LF shebang');
+          assert.ok(!cli.includes('\r'), 'bin/cli.mjs must use LF line endings');
+          const client = new UltrathinkClient({ apiKey: '', paymentSignature: '' });
+          assert.equal(client.userAgent, 'ultrathink-decision-desk/' + pkg.version);
+          if (process.env.GITHUB_REF_TYPE === 'tag') {
+            assert.equal(process.env.GITHUB_REF_NAME, 'v' + pkg.version);
+          }
+          EOF
+      - run: npm test
+
+  pack:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Package and validate tarball
+        run: |
+          mkdir -p assets
+          npm pack --ignore-scripts --pack-destination assets
+          ver=$(node -p "const p=require('./package.json'); p.name+'@'+p.version")
+          cd assets
+          tar -tzf ./*.tgz > files.txt
+          grep -qx 'package/index.mjs' files.txt
+          grep -qx 'package/index.d.ts' files.txt
+          grep -qx 'package/bin/cli.mjs' files.txt
+          grep -qx 'package/src/client.mjs' files.txt
+          grep -qx 'package/src/http.mjs' files.txt
+          grep -qx 'package/README.md' files.txt
+          grep -qx 'package/LICENSE' files.txt
+          if grep -Eq '^package/(test/|\.github/)' files.txt; then
+            echo "Unexpected dev/test files in npm tarball"
+            exit 1
+          fi
+          rm -f files.txt
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] || ! npm view "$ver" version >/dev/null 2>&1; then
+            npm publish --access public --dry-run --ignore-scripts ./*.tgz
+          else
+            echo "Skipping npm publish --dry-run on non-tag ref: $ver is already published on npm."
+          fi
+          sha256sum *.tgz > SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: assets/
+          if-no-files-found: error
+          retention-days: 2
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [test, pack]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+      - name: Publish GitHub Release with tarball and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" ./*.tgz SHA256SUMS.txt --verify-tag \
+            --repo "$GITHUB_REPOSITORY" --title "Ultrathink Decision Desk $GITHUB_REF_NAME" \
+            --notes "Zero-dependency MCP bridge, CLI, and JavaScript/TypeScript SDK for Ultrathink Agent Decision Desk. Verify SHA256SUMS.txt before installing. [Documentation](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md)."
+
+  npm:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_npm && startsWith(github.ref, 'refs/tags/v')
+    needs: [test, pack]
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+      - name: Match tested tarball against public GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern '*.tgz' --dir published
+          cmp ./*.tgz published/*.tgz
+          sha256sum -c SHA256SUMS.txt
+      - run: npm publish --access public --provenance --ignore-scripts ./*.tgz

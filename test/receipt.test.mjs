@@ -83,8 +83,13 @@ test('SEC filters are identical on tool calls, execution and quote, including no
     await assert.rejects(c.equityDD('NVDA',options));
     await assert.rejects(c.quote('equity-dd','NVDA',options));
   }
-  await assert.rejects(c.quote('prediction-edge','example',{slug:'other'}));
+  await assert.rejects(c.quote('prediction-edge','example',{unknown:'other'}));
+  await assert.rejects(c.quote('prediction-edge','',{slug:'a',marketId:'1'}));
   assert.equal(seen.length,3);
+  const slugQuote = await c.quote('prediction-edge','',{slug:'btc-100k'});
+  assert.deepEqual(slugQuote.request,{method:'GET',path:'/v1/x402/prediction-edge',params:{slug:'btc-100k'}});
+  const idQuote = await c.quote('prediction-edge','',{marketId:'12345'});
+  assert.deepEqual(idQuote.request,{method:'GET',path:'/v1/x402/prediction-edge',params:{market_id:'12345'}});
 });
 
 test('quotes withhold private values and require a v2 header and one USDC amount',async()=>{

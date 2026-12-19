@@ -5,6 +5,14 @@ export interface DeskFetchResponse {
   readonly redirected?: boolean;
   readonly url?: string;
   readonly headers: { get(name: string): string | null };
+  readonly body?: {
+    getReader?: () => {
+      read(): Promise<{ done: boolean; value?: Uint8Array }>;
+      cancel?: () => Promise<unknown>;
+      releaseLock?: () => void;
+    };
+    cancel?: () => Promise<unknown>;
+  } | null;
   text(): Promise<string>;
 }
 export type DeskFetch = typeof globalThis extends { fetch: infer F } ? F : (
@@ -18,6 +26,7 @@ export interface DeskInput {
 }
 export interface DeskOutput { write(chunk: string): unknown }
 export interface DeskBridge {
+  readonly drained: Promise<void>;
   close(): void;
   pause(): unknown;
   resume(): unknown;
@@ -35,6 +44,12 @@ export interface CompanyLookupOptions {
   forcePaid?: boolean;
 }
 
+export interface PredictionOptions {
+  slug?: string;
+  marketId?: string;
+  market_id?: string;
+  forcePaid?: boolean;
+}
 
 export declare const DEFAULT_BASE_URL: string;
 
@@ -53,6 +68,9 @@ export interface UltrathinkClientOptions {
   userAgent?: string;
   fetch?: DeskFetch;
   timeoutMs?: number;
+  actorsCacheTtlMs?: number;
+  toolsCacheTtlMs?: number;
+  maxRetries?: number;
 }
 
 export type QuoteProduct = 'equity-dd' | 'insider-trades' | 'prediction-edge' | 'token-verdict' | 'company-compliance-dd' | 'web-extract';
@@ -62,6 +80,7 @@ export interface PriceOffer {
   payTo: string;
   amountAtomic: string;
   amountUsdc: string;
+  extra?: Record<string, string | number | boolean>;
 }
 export interface SecFilters {
   limit?: number;
@@ -70,10 +89,23 @@ export interface SecFilters {
   transactionType?: string;
   transaction_type?: string;
 }
+export interface EquityFundamentals {
+  status: string;
+  period_end: string | null;
+  latest_annual_report_date: string | null;
+  xbrl_data_stale: boolean | null;
+  xbrl_filing_lag_days: number | null;
+  revenue_latest_usd: number | null;
+  operating_margin_pct: number | null;
+  cash_period_end: string | null;
+  debt_period_end: string | null;
+  shares_period_end: string | null;
+  [key: string]: unknown;
+}
 export interface QuoteRequest {
   method: 'GET';
   path: string;
-  params: Record<string,string|number>;
+  params: Record<string, string | number>;
   /** Names of inputs withheld from display. */
   withheld?: string[];
 }
@@ -146,32 +178,99 @@ export interface ActorDirectory {
   actors: ActorListing[];
 }
 
+export interface McpToolDefinition {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+}
+export interface McpResource {
+  uri: string;
+  name?: string;
+  description?: string;
+  mimeType?: string;
+  [key: string]: unknown;
+}
+export interface McpResourceContent {
+  uri: string;
+  mimeType?: string;
+  text?: string;
+  blob?: string;
+  [key: string]: unknown;
+}
+export interface McpServerCard {
+  schema_version?: string;
+  name?: string;
+  description?: string;
+  endpoint?: string;
+  transport?: string;
+  tool_count?: number;
+  tools?: Array<{ name: string; description?: string; readOnlyHint?: boolean }>;
+  resources?: McpResource[];
+  [key: string]: unknown;
+}
+
+export interface JsonSchemaObject {
+  type: 'object';
+  properties: Record<string, Record<string, unknown>>;
+  required?: string[];
+  additionalProperties?: boolean;
+}
+export interface OpenAITool {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: JsonSchemaObject;
+  };
+}
+export interface AnthropicTool {
+  name: string;
+  description: string;
+  input_schema: JsonSchemaObject;
+}
+
 export declare class UltrathinkClient {
   baseUrl: string;
   apiKey: string;
   paymentSignature: string;
+  userAgent: string;
+  fetchImpl: DeskFetch;
+  timeoutMs: number;
+  actorsCacheTtlMs: number;
+  toolsCacheTtlMs: number;
+  maxRetries: number;
   constructor(options?: UltrathinkClientOptions);
   /** Fetch public listings anonymously and filter locally. Never starts an Actor. */
   listActors(query?: string): Promise<ActorDirectory>;
+  /** Fetch the public SEP-1649 MCP server card anonymously (`GET /.well-known/mcp/server-card.json`). */
+  serverCard(): Promise<McpServerCard>;
   quote<P extends QuoteProduct>(product: P, value: string, options?:
-    P extends 'company-compliance-dd' ? Omit<CompanyLookupOptions,'forcePaid'> :
+    P extends 'company-compliance-dd' ? Omit<CompanyLookupOptions, 'forcePaid'> :
     P extends 'insider-trades' | 'equity-dd' ? SecFilters :
-    P extends 'token-verdict' ? {chain?: string} :
-    P extends 'web-extract' ? {maxChars?: number} : Record<string,never>
+    P extends 'prediction-edge' ? Omit<PredictionOptions, 'forcePaid'> :
+    P extends 'token-verdict' ? { chain?: string } :
+    P extends 'web-extract' ? { maxChars?: number } : Record<string, never>
   ): Promise<PriceQuote>;
   equityDD(ticker: string, opts?: SecFilters & { forcePaid?: boolean }): Promise<UltrathinkResponse>;
   insiderTrades(ticker: string, opts?: SecFilters): Promise<UltrathinkResponse>;
-  predictionEdge(query: string, opts?: { forcePaid?: boolean }): Promise<UltrathinkResponse>;
+  predictionEdge(query?: string, opts?: PredictionOptions): Promise<UltrathinkResponse>;
   tokenVerdict(address: string, chain?: string, opts?: { forcePaid?: boolean }): Promise<UltrathinkResponse>;
   companyComplianceDD(company: string, opts?: CompanyLookupOptions): Promise<UltrathinkResponse>;
   webExtract(url: string, opts?: { maxChars?: number; forcePaid?: boolean }): Promise<UltrathinkResponse>;
   mcpRequest(payload: Record<string, any>): Promise<any>;
-  listTools(): Promise<Array<{ name: string; description?: string; inputSchema?: any }>>;
+  listTools(): Promise<McpToolDefinition[]>;
+  listResources(): Promise<McpResource[]>;
+  readResource(uri: string): Promise<McpResourceContent[]>;
   callTool(name: string, args?: Record<string, any>): Promise<any>;
 }
 
 export declare function createOpenAITools(client?: UltrathinkClient): {
-  tools: Array<Record<string, any>>;
+  tools: OpenAITool[];
+  execute: (name: string, args?: Record<string, any>) => Promise<UltrathinkResponse>;
+};
+
+export declare function createAnthropicTools(client?: UltrathinkClient): {
+  tools: AnthropicTool[];
   execute: (name: string, args?: Record<string, any>) => Promise<UltrathinkResponse>;
 };
 

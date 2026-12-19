@@ -42,8 +42,10 @@ export async function checkResponse(body, response, path, params) {
     value.provider === 'ultrathink-labs' || value.fields_guaranteed !== undefined);
   const nested = Array.isArray(body.data) && body.data.some(marked);
   if (!native && !marked(body) && !nested && !response.headers.get('x-ultrathink-version')) return;
-  const record = nested && !marked(body) && body.data.length === 1 ? body.data[0] : body;
+  const isNested = nested && !marked(body) && body.data.length === 1;
+  const record = isNested ? body.data[0] : body;
   const receipt = await verifyResult(record);
+  if (isNested && (body.partial || body.truncated) && !receipt.partial) invalid();
   const feedback = response.headers.get('x-feedback-code');
   const product = path.split('/').pop();
   const demo = path.startsWith('/v1/demo/');

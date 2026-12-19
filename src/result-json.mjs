@@ -42,11 +42,12 @@ export function parseResultJson(text) {
         if (w !== 32 && w !== 9 && w !== 10 && w !== 13) break;
         next++;
       }
-      if (text.charCodeAt(next) !== 58) continue; // ':'
+      if (text.charCodeAt(next) !== 58) { i = next - 1; continue; } // ':'
       const key = hasEscape ? JSON.parse(text.slice(start, i + 1)) : text.slice(start + 1, i);
       const keys = objects[objects.length - 1];
       if (keys.has(key)) ambiguous();
       keys.add(key);
+      i = next;
     } else if (code === 45 || (code >= 48 && code <= 57)) { // '-' or '0'-'9'
       const start = i;
       while (i + 1 < len) {

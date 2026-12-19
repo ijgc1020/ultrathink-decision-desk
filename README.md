@@ -65,11 +65,11 @@ Add `--json` for machine-readable results. HTTP errors produce a nonzero exit co
 
 | Command | What to examine |
 | --- | --- |
-| `equity` | SEC facts in `fundamentals` and insider activity in `cluster_summary`. Check the reported period and any XBRL lag before using the figures. |
-| `prediction` | One Polymarket market, order-book depth, slippage estimates and a possible Kalshi comparison. Prices are indicative. Contract equivalence and simultaneous fills are unverified. |
+| `equity` | SEC facts in `fundamentals` and insider activity in `cluster_summary`. Check the reported `period_end`, balance-sheet point-in-time labels (`cash_period_end`, `debt_period_end`, `shares_period_end`), and any XBRL lag before using the figures. |
+| `prediction` | One Polymarket market, order-book depth, slippage estimates and a possible Kalshi comparison. Supports `--slug` or `--market-id` for exact markets. Prices are indicative. Contract equivalence and simultaneous fills are unverified. |
 | `token` | Available liquidity, holder, contract and tax indicators. Check source coverage for the chosen chain. |
-| `compliance` | Company registry matches, source status and applicable French notice checks. A registry match alone does not establish identity or financial standing. |
-| `web` | Extracted Markdown, headings, Open Graph metadata and a token estimate. |
+| `compliance` | Company registry matches, source status and applicable French notice checks. Supports `--domain` for optional website checks. A registry match alone does not establish identity or financial standing. |
+| `web` | Extracted Markdown, headings, Open Graph metadata and a token estimate. Supports `--max-chars` (500–50000). |
 
 ## Find an Apify Actor
 
@@ -88,7 +88,7 @@ npm install ultrathink-decision-desk
 Save this as `example.mjs` and run `node example.mjs`. Empty credential options keep the request on the public demo.
 
 ```js
-import { UltrathinkClient, createOpenAITools } from 'ultrathink-decision-desk';
+import { UltrathinkClient, createOpenAITools, createAnthropicTools } from 'ultrathink-decision-desk';
 
 const desk = new UltrathinkClient({ apiKey: '', paymentSignature: '' });
 const result = await desk.equityDD('NVDA');
@@ -99,9 +99,23 @@ const { tools, execute } = createOpenAITools(desk);
 console.log(tools.map(tool => tool.function.name));
 const lookup = await execute('company_compliance_dd', { company: 'Mistral', country: 'FR' });
 console.log(lookup.status, lookup.data.findings);
+
+const anthropic = createAnthropicTools(desk);
+console.log(anthropic.tools.map(tool => tool.name));
 ```
 
-The five function schemas are a separate adapter for applications using function calling. The gateway's MCP tool list is available through `await desk.listTools()`.
+The six function schemas are provided in both OpenAI (`createOpenAITools`) and Anthropic Messages API (`createAnthropicTools`) formats with a shared `execute` dispatcher.
+
+### MCP Discovery (SEP-1649) and Resources
+
+Inspect the gateway's [SEP-1649 MCP Server Card](https://api.eurocompliancestudio.com/.well-known/mcp/server-card.json) anonymously, or list tools and read-only MCP resources over JSON-RPC:
+
+```js
+const card = await desk.serverCard();
+const mcpTools = await desk.listTools();
+const resources = await desk.listResources();
+const contents = await desk.readResource(resources[0].uri);
+```
 
 ## Connect a desktop MCP client
 

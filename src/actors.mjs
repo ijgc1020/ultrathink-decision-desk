@@ -1,3 +1,5 @@
+import { fetchBoundedText, normalizeBaseUrl } from './http.mjs';
+
 const owner = 'ultrathink-labs';
 const text = value => typeof value === 'string' && value.trim() && !/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(value);
 const field = value => text(value) && /^[a-z][a-z0-9_]*$/i.test(value);
@@ -40,39 +42,90 @@ function validDirectory(doc) {
 const tokens = value => value.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
   .replace(/([a-z])([0-9])/g, '$1 $2').match(/[\p{L}\p{N}]+/gu) || [];
 
-// Fetch only the publisher's complete index. No search data or Desk authorization
-// belongs in this request. Links in the response are for inspection only.
-export async function listActors({ baseUrl, fetchImpl, timeoutMs }, query) {
-  if (typeof query !== 'string') throw new TypeError('Use text to search the Actor directory.');
-  const words = tokens(query);
+const SHORT_EXACT_RE = /^(sec|us|uk|eu|ai|fr)$/;
+
+function buildIndex(doc) {
+  return doc.actors.map(a => {
+    // Match word prefixes so "VAT" cannot match "private". Preserve whole camelCase keys too.
+    const fields = [a.id, a.title, a.category, a.summary, a.event, ...a.inputs, ...a.keywords,
+      a.inputs.join(' ').replace(/([a-z])([A-Z])/g, '$1 $2')];
+    const terms = tokens(fields.join(' '));
+    return { actor: a, terms, termSet: new Set(terms) };
+  });
+}
+
+function filterActors(doc, indexed, query, words, clone = false) {
+  let matches;
+  if (!words.length) {
+    matches = query.trim() ? [] : doc.actors;
+  } else {
+    matches = [];
+    for (let i = 0; i < indexed.length; i++) {
+      const entry = indexed[i];
+      if (words.every(word => SHORT_EXACT_RE.test(word) ? entry.termSet.has(word) : entry.terms.some(term => term.startsWith(word)))) {
+        matches.push(entry.actor);
+      }
+    }
+  }
+  return { ...doc, count: matches.length, actors: clone ? matches.map(a => structuredClone(a)) : matches };
+}
+
+async function fetchDirectory(baseUrl, fetchImpl, timeoutMs) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  let doc;
   try {
-    const url = new URL(baseUrl + '/actors.json');
-    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
-        /(^|\.)apify\.com\.?$/i.test(url.hostname)) throw new Error();
-    const res = await fetchImpl(url.href, {
+    const url = new URL(normalizeBaseUrl(baseUrl) + '/actors.json');
+    if (/(^|\.)apify\.com\.?$/i.test(url.hostname)) throw new Error();
+    const { res, text: rawText } = await fetchBoundedText(fetchImpl, url.href, {
       method: 'GET', headers: { accept: 'application/json' }, signal: controller.signal,
-      credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
     });
-    if (res.status !== 200 || !res.ok || res.redirected || (res.url && res.url !== url.href) ||
+    if (res.status !== 200 || !res.ok ||
         res.headers.get('content-range') !== null ||
         !/^application\/json(?:;|$)/i.test(res.headers.get('content-type') || '')) throw new Error();
-    doc = JSON.parse(await res.text());
+    const doc = JSON.parse(rawText);
     if (!validDirectory(doc)) throw new Error();
+    return { doc, indexed: buildIndex(doc) };
   } catch {
     throw new Error('Could not verify the Actor directory. Check your gateway and try again.');
   } finally {
     clearTimeout(timeout);
   }
-  const actors = doc.actors.filter(a => {
-    if (!words.length) return !query.trim();
-    // Match word prefixes so "VAT" cannot match "private". Preserve whole camelCase keys too.
-    const fields = [a.id, a.title, a.category, a.summary, a.event, ...a.inputs, ...a.keywords,
-      a.inputs.join(' ').replace(/([a-z])([A-Z])/g, '$1 $2')];
-    const terms = tokens(fields.join(' '));
-    return words.every(word => /^(sec|us|uk|eu|ai|fr)$/.test(word) ? terms.includes(word) : terms.some(term => term.startsWith(word)));
-  });
-  return { ...doc, count: actors.length, actors };
+}
+
+// Fetch only the publisher's complete index. No search data or Desk authorization
+// belongs in this request. Links in the response are for inspection only.
+export async function listActors({ baseUrl, fetchImpl, timeoutMs, actorsCacheTtlMs = 0 }, query, cacheState = null) {
+  if (typeof query !== 'string') throw new TypeError('Use text to search the Actor directory.');
+  const words = tokens(query);
+  let origin;
+  try {
+    origin = normalizeBaseUrl(baseUrl);
+    if (/(^|\.)apify\.com\.?$/i.test(new URL(origin).hostname)) throw new Error();
+  } catch {
+    throw new Error('Could not verify the Actor directory. Check your gateway and try again.');
+  }
+  const ttl = Number.isInteger(actorsCacheTtlMs) && actorsCacheTtlMs > 0 ? actorsCacheTtlMs : 0;
+  if (ttl > 0 && cacheState) {
+    const now = Date.now();
+    const hit = cacheState.entry;
+    if (hit && hit.baseUrl === origin && hit.fetchImpl === fetchImpl && hit.expMs > now) {
+      return filterActors(hit.doc, hit.indexed, query, words, true);
+    }
+    const pending = cacheState.inFlight;
+    if (pending && pending.baseUrl === origin && pending.fetchImpl === fetchImpl) {
+      const loaded = await pending.promise;
+      return filterActors(loaded.doc, loaded.indexed, query, words, true);
+    }
+    const task = { baseUrl: origin, fetchImpl, promise: fetchDirectory(origin, fetchImpl, timeoutMs) };
+    cacheState.inFlight = task;
+    try {
+      const loaded = await task.promise;
+      cacheState.entry = { baseUrl: origin, fetchImpl, expMs: Date.now() + ttl, ...loaded };
+      return filterActors(loaded.doc, loaded.indexed, query, words, true);
+    } finally {
+      if (cacheState.inFlight === task) cacheState.inFlight = null;
+    }
+  }
+  const loaded = await fetchDirectory(origin, fetchImpl, timeoutMs);
+  return filterActors(loaded.doc, loaded.indexed, query, words, false);
 }

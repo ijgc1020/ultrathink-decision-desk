@@ -10,11 +10,32 @@ export function unknownPayment() {
 }
 
 function decode(encoded) {
-  if (typeof encoded !== 'string' || !encoded || encoded.length > 32768) return null;
+  if (typeof encoded !== 'string' || encoded.length > 32768) return null;
+  const raw = encoded.trim();
+  if (!raw) return null;
+  const norm = raw.replace(/-/g, '+').replace(/_/g, '/');
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(norm)) return null;
+  if (norm.includes('=') && norm.length % 4 !== 0) return null;
+  const rem = norm.length % 4;
+  if (rem === 1) return null;
+  const padded = rem ? norm + '='.repeat(4 - rem) : norm;
   try {
-    const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+    const bytes = Uint8Array.from(atob(padded), c => c.charCodeAt(0));
     return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
   } catch { return null; }
+}
+
+function publicExtra(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const clean = {};
+  for (const k of Object.keys(raw).sort()) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    const v = raw[k];
+    if (typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v)) || typeof v === 'boolean') {
+      clean[k] = v;
+    }
+  }
+  return Object.keys(clean).length ? clean : undefined;
 }
 
 function offer(row) {
@@ -26,9 +47,11 @@ function offer(row) {
   if (!base && !sol) return null;
   const digits = row.amount.padStart(7, '0');
   const fraction = digits.slice(-6).replace(/0+$/, '').padEnd(2, '0');
+  const extra = publicExtra(row.extra);
   return {
     network: row.network, asset: row.asset, payTo: row.payTo, amountAtomic: row.amount,
     amountUsdc: digits.slice(0, -6) + '.' + fraction,
+    ...(extra ? { extra } : {}),
   };
 }
 
@@ -47,9 +70,10 @@ export function readQuote(body, headers, endpoint) {
   // An offer without v2 payment terms in the response header cannot be used
   // by a standard x402 client. Do not present a body-only example as a quote.
   if (!offers || !headers.get('payment-required')) return null;
+  const expected = JSON.stringify(offers);
   for (const name of ['payment-required', 'x-payment-required']) {
     const value = headers.get(name);
-    if (value !== null && JSON.stringify(publicOffers(decode(value), endpoint)) !== JSON.stringify(offers)) return null;
+    if (value !== null && JSON.stringify(publicOffers(decode(value), endpoint)) !== expected) return null;
   }
   return { status: 'quote', offers };
 }
