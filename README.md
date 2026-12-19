@@ -1,6 +1,6 @@
 # Ultrathink Decision Desk
 
-[![ijgc1020/ultrathink-decision-desk MCP server](https://glama.ai/mcp/servers/ijgc1020/ultrathink-decision-desk/badges/score.svg)](https://glama.ai/mcp/servers/ijgc1020/ultrathink-decision-desk) [![npm version](https://img.shields.io/npm/v/ultrathink-decision-desk.svg)](https://www.npmjs.com/package/ultrathink-decision-desk)
+[![Checked by What Agents Buy](https://whatagentsbuy.com/badge/api.eurocompliancestudio.com.svg)](https://whatagentsbuy.com/s/api.eurocompliancestudio.com?utm_source=badge) [![ijgc1020/ultrathink-decision-desk MCP server](https://glama.ai/mcp/servers/ijgc1020/ultrathink-decision-desk/badges/score.svg)](https://glama.ai/mcp/servers/ijgc1020/ultrathink-decision-desk) [![npm version](https://img.shields.io/npm/v/ultrathink-decision-desk.svg)](https://www.npmjs.com/package/ultrathink-decision-desk)
 
 A Node.js 18+ command line, JavaScript client with TypeScript declarations, and local stdio bridge for the [Ultrathink gateway](https://eurocompliancestudio.com/benchmarks). There are no runtime package dependencies.
 
