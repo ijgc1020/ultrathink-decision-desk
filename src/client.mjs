@@ -814,6 +814,12 @@ function createToolExecutor(client) {
         if (a.domain !== undefined && a.url !== undefined && a.domain !== a.url) {
           throw new TypeError('Supply a single website URL using domain or url.');
         }
+        if (a.vat_country !== undefined && a.vatCountry !== undefined && a.vat_country !== a.vatCountry) {
+          throw new TypeError('Supply a single VAT country using vat_country or vatCountry.');
+        }
+        if (a.vat_number !== undefined && a.vatNumber !== undefined && a.vat_number !== a.vatNumber) {
+          throw new TypeError('Supply a single VAT number using vat_number or vatNumber.');
+        }
         return client.companyComplianceDD(a.company ?? a.q ?? '', {
           country: a.country,
           domain: a.domain ?? a.url,
@@ -823,6 +829,9 @@ function createToolExecutor(client) {
         });
       }
       case 'web_extract_markdown':
+        if (a.max_chars !== undefined && a.maxChars !== undefined && a.max_chars !== a.maxChars) {
+          throw new TypeError('Supply a single character limit using max_chars or maxChars.');
+        }
         return client.webExtract(a.url, { maxChars: a.max_chars ?? a.maxChars });
       default:
         throw new Error(`Unknown Ultrathink tool: ${name}`);

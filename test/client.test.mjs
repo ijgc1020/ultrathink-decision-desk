@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { UltrathinkClient, createOpenAITools, startMcpStdioBridge } from '../index.mjs';
+import { UltrathinkClient, createAnthropicTools, createOpenAITools, startMcpStdioBridge } from '../index.mjs';
 
 test('UltrathinkClient routes flagship assets to /v1/demo/* and custom assets to /v1/x402/*', async () => {
   const seen = [];
@@ -236,4 +236,40 @@ test('MCP rejects ambiguous JSON-RPC frames, incomplete transport and malformed 
   assert.equal(await fixture(new Response(null, { status: 202 })).mcpRequest({
     jsonrpc, method: 'notifications/initialized',
   }), null);
+});
+
+test('createToolExecutor rejects conflicting snake_case and camelCase tool arguments before any network call', async () => {
+  let calls = 0;
+  const client = new UltrathinkClient({
+    apiKey: '',
+    paymentSignature: '',
+    fetch: async (url) => { calls++; return Response.json({ url }); },
+  });
+  for (const factory of [createOpenAITools, createAnthropicTools]) {
+    const { execute } = factory(client);
+    await assert.rejects(
+      execute('company_compliance_dd', { company: 'Sample', vat_country: 'DE', vatCountry: 'FR', vat_number: '123456789' }),
+      /vat_country or vatCountry/,
+    );
+    await assert.rejects(
+      execute('company_compliance_dd', { company: 'Sample', vat_country: 'DE', vat_number: '123456789', vatNumber: '987654321' }),
+      /vat_number or vatNumber/,
+    );
+    await assert.rejects(
+      execute('web_extract_markdown', { url: 'https://eurocompliancestudio.com/', max_chars: 1000, maxChars: 2000 }),
+      /max_chars or maxChars/,
+    );
+    assert.equal(calls, 0);
+  }
+  const { execute } = createOpenAITools(client);
+  const sameVat = await execute('company_compliance_dd', {
+    company: 'Sample', vat_country: 'DE', vatCountry: 'DE', vat_number: '123456789', vatNumber: '123456789',
+  });
+  assert.equal(new URL(sameVat.data.url).searchParams.get('vat_country'), 'DE');
+  assert.equal(new URL(sameVat.data.url).searchParams.get('vat_number'), '123456789');
+  const sameChars = await execute('web_extract_markdown', {
+    url: 'https://eurocompliancestudio.com/', max_chars: 1500, maxChars: 1500,
+  });
+  assert.equal(new URL(sameChars.data.url).searchParams.get('max_chars'), '1500');
+  assert.equal(calls, 2);
 });
