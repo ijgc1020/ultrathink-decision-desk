@@ -71,6 +71,8 @@ export interface UltrathinkClientOptions {
   actorsCacheTtlMs?: number;
   toolsCacheTtlMs?: number;
   maxRetries?: number;
+  /** Optional MCP vertical toolset ('desk' | 'sec' | 'markets' | 'crypto' | 'eu' | 'web' | 'all', or comma-separated toolsets). */
+  toolset?: string;
 }
 
 export type QuoteProduct = 'equity-dd' | 'insider-trades' | 'prediction-edge' | 'token-verdict' | 'company-compliance-dd' | 'web-extract';
@@ -253,6 +255,7 @@ export declare class UltrathinkClient {
   actorsCacheTtlMs: number;
   toolsCacheTtlMs: number;
   maxRetries: number;
+  toolset: string;
   constructor(options?: UltrathinkClientOptions);
   /** Fetch public listings anonymously and filter locally. Never starts an Actor. */
   listActors(query?: string): Promise<ActorDirectory>;

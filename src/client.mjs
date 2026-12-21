@@ -46,7 +46,10 @@ function isForbiddenIPv4(a, b, c, d) {
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
   if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 88 && c === 99) return true;
   if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
   return false;
 }
 
@@ -109,8 +112,12 @@ function isForbiddenHost(hostname) {
     }
     return false;
   }
-  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') ||
-      h.endsWith('.internal') || h.endsWith('.home.arpa') || !h.includes('.')) {
+  if (h === 'localhost' || h === 'metadata.google.internal' || h === 'metadata.goog' ||
+      h.endsWith('.localhost') || h.endsWith('.local') ||
+      h.endsWith('.internal') || h.endsWith('.home.arpa') || h.endsWith('.metadata.goog') ||
+      h.endsWith('.nip.io') || h.endsWith('.sslip.io') || h.endsWith('.xip.io') ||
+      h.endsWith('.localtest.me') || h.endsWith('.lvh.me') || h.endsWith('.vcap.me') ||
+      !h.includes('.')) {
     return true;
   }
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) {
@@ -137,6 +144,69 @@ function normalizeOptionsObject(options, message) {
     throw new TypeError(message);
   }
   return opts;
+}
+
+const MCP_PROTOCOL_VERSION = '2025-11-25';
+const TOOLSET_TOKEN_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+
+function normalizeToolset(value) {
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value !== 'string') {
+    throw new TypeError('Provide toolset as text (e.g. desk, sec, markets, crypto, eu, web, all, or comma-separated names).');
+  }
+  if (CONTROL_CHAR_RE.test(value)) {
+    throw new TypeError('toolset must not contain control characters.');
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  const parts = trimmed.split(',').map(part => part.trim().toLowerCase());
+  if (parts.some(part => !part || !TOOLSET_TOKEN_RE.test(part))) {
+    throw new TypeError('Use valid toolset names such as desk, sec, markets, crypto, eu, web, or all.');
+  }
+  const unique = [...new Set(parts)];
+  if (unique.includes('all')) {
+    if (unique.length > 1) {
+      throw new TypeError("Use 'all' alone or list specific toolsets.");
+    }
+    return 'all';
+  }
+  return unique.join(',');
+}
+
+function mcpEndpointUrl(baseUrl, rawToolset) {
+  const toolset = normalizeToolset(rawToolset);
+  if (!toolset || toolset === 'all') return baseUrl + '/mcp';
+  if (!toolset.includes(',')) return baseUrl + '/mcp/' + toolset;
+  return baseUrl + '/mcp?toolset=' + toolset;
+}
+
+function parseSseJsonRpc(text, expectedId) {
+  const blocks = text.split(/\r\n\r\n|\n\n|\r\r/);
+  const messages = [];
+  for (const block of blocks) {
+    if (!block.trim()) continue;
+    const dataLines = [];
+    for (const rawLine of block.split(/\r\n|\n|\r/)) {
+      if (rawLine.startsWith('data:')) {
+        const rest = rawLine.slice(5);
+        dataLines.push(rest.startsWith(' ') ? rest.slice(1) : rest);
+      }
+    }
+    if (!dataLines.length) continue;
+    const payloadText = dataLines.join('\n').trim();
+    if (!payloadText) continue;
+    let parsed;
+    try { parsed = JSON.parse(payloadText); }
+    catch { throw new Error('MCP gateway returned an empty or invalid JSON response.'); }
+    messages.push(parsed);
+  }
+  if (expectedId === undefined) return null;
+  const matching = messages.filter(m => m && typeof m === 'object' && !Array.isArray(m) && Object.hasOwn(m, 'id') && m.id === expectedId);
+  if (matching.length === 1) return matching[0];
+  if (matching.length > 1 || messages.some(m => m && typeof m === 'object' && !Array.isArray(m) && Object.hasOwn(m, 'id'))) {
+    throw new Error('MCP gateway returned an invalid or mismatched response.');
+  }
+  throw new Error('MCP gateway returned an empty or invalid JSON response.');
 }
 
 function vatQuery(options, country) {
@@ -314,6 +384,7 @@ export class UltrathinkClient {
     if (!Number.isInteger(this.maxRetries) || this.maxRetries < 0 || this.maxRetries > 3) {
       throw new RangeError('maxRetries must be an integer between 0 and 3.');
     }
+    this.toolset = normalizeToolset(opts.toolset ?? env.ULTRATHINK_TOOLSET ?? '');
   }
 
   _headers(extra = {}, direct = false, resolvedBaseUrl = null) {
@@ -593,13 +664,18 @@ export class UltrathinkClient {
 
   async mcpRequest(payload) {
     const baseUrl = normalizeBaseUrl(this.baseUrl);
+    const endpointUrl = mcpEndpointUrl(baseUrl, this.toolset);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      const headers = this._headers({ 'content-type': 'application/json' }, false, baseUrl);
+      const headers = this._headers({
+        accept: 'application/json, text/event-stream',
+        'content-type': 'application/json',
+        'mcp-protocol-version': MCP_PROTOCOL_VERSION,
+      }, false, baseUrl);
       let res, text;
       try {
-        ({ res, text } = await fetchBoundedText(this.fetchImpl, baseUrl + '/mcp', {
+        ({ res, text } = await fetchBoundedText(this.fetchImpl, endpointUrl, {
           method: 'POST', headers, body: JSON.stringify(payload), signal: controller.signal,
         }));
       } catch (err) {
@@ -611,10 +687,16 @@ export class UltrathinkClient {
       if (!res.ok) throw new Error('MCP request failed with HTTP ' + res.status + '.');
       if (res.status === 206 || res.headers.get('content-range')) throw new Error('MCP response was incomplete.');
       if (!text.trim() && payload?.id === undefined) return null;
+      const contentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
       let message;
-      try { message = JSON.parse(text); }
-      catch { throw new Error('MCP gateway returned an empty or invalid JSON response.'); }
-      if (!message || message.jsonrpc !== '2.0' || (payload.id !== undefined && message.id !== payload.id) ||
+      if (contentType === 'text/event-stream') {
+        message = parseSseJsonRpc(text, payload?.id);
+        if (message === null && payload?.id === undefined) return null;
+      } else {
+        try { message = JSON.parse(text); }
+        catch { throw new Error('MCP gateway returned an empty or invalid JSON response.'); }
+      }
+      if (!message || message.jsonrpc !== '2.0' || (payload?.id !== undefined && message.id !== payload.id) ||
           Object.hasOwn(message, 'result') === Object.hasOwn(message, 'error') ||
           ('error' in message && (!Number.isInteger(message.error?.code) || typeof message.error?.message !== 'string'))) {
         throw new Error('MCP gateway returned an invalid or mismatched response.');
@@ -629,16 +711,17 @@ export class UltrathinkClient {
     const ttl = this.toolsCacheTtlMs;
     if (ttl > 0) {
       const baseUrl = normalizeBaseUrl(this.baseUrl);
+      const endpointUrl = mcpEndpointUrl(baseUrl, this.toolset);
       const apiKey = normalizeCredential(this.apiKey, 'API key');
       if (apiKey && new URL(baseUrl).protocol !== 'https:') {
         throw new Error('Configure an HTTPS gateway before sending authorization.');
       }
       const hit = this.#toolsCache.entry;
-      if (hit && hit.expMs > Date.now() && hit.baseUrl === baseUrl && hit.apiKey === apiKey && hit.fetchImpl === this.fetchImpl) {
+      if (hit && hit.expMs > Date.now() && hit.endpointUrl === endpointUrl && hit.apiKey === apiKey && hit.fetchImpl === this.fetchImpl) {
         return structuredClone(hit.tools);
       }
       const pending = this.#toolsCache.inFlight;
-      if (pending && pending.baseUrl === baseUrl && pending.apiKey === apiKey && pending.fetchImpl === this.fetchImpl) {
+      if (pending && pending.endpointUrl === endpointUrl && pending.apiKey === apiKey && pending.fetchImpl === this.fetchImpl) {
         return structuredClone(await pending.promise);
       }
       const run = (async () => {
@@ -649,11 +732,11 @@ export class UltrathinkClient {
         }
         return resp.result.tools;
       })();
-      const task = { baseUrl, apiKey, fetchImpl: this.fetchImpl, promise: run };
+      const task = { endpointUrl, apiKey, fetchImpl: this.fetchImpl, promise: run };
       this.#toolsCache.inFlight = task;
       try {
         const tools = await run;
-        this.#toolsCache.entry = { baseUrl, apiKey, fetchImpl: this.fetchImpl, expMs: Date.now() + ttl, tools };
+        this.#toolsCache.entry = { endpointUrl, apiKey, fetchImpl: this.fetchImpl, expMs: Date.now() + ttl, tools };
         return structuredClone(tools);
       } finally {
         if (this.#toolsCache.inFlight === task) this.#toolsCache.inFlight = null;
@@ -750,7 +833,7 @@ const TOOL_SPECS = [
       type: 'object',
       properties: {
         address: { type: 'string', description: 'Token mint or 0x contract address' },
-        chain: { type: 'string', description: 'Chain name: solana, base, ethereum, arbitrum, polygon, bsc' },
+        chain: { type: 'string', enum: ['solana', 'base', 'ethereum', 'arbitrum', 'polygon', 'bsc'], description: 'Chain name: solana, base, ethereum, arbitrum, polygon, bsc' },
       },
       additionalProperties: false,
       required: ['address'],
@@ -763,7 +846,7 @@ const TOOL_SPECS = [
       type: 'object',
       properties: {
         company: { type: 'string', description: 'Company name (e.g. Mistral, SAP)' },
-        country: { type: 'string', description: 'Registry lookup in FR, PL, CZ, NO, BR or GLOBAL.' },
+        country: { type: 'string', enum: ['FR', 'PL', 'CZ', 'NO', 'BR', 'GLOBAL'], description: 'Registry lookup in FR, PL, CZ, NO, BR or GLOBAL.' },
         vat_country: { type: 'string', description: 'Two-letter issuing country for VIES.' },
         vat_number: { type: 'string', description: 'VAT number for VIES lookup on the full route.' },
         domain: { type: 'string', description: 'Optional public website URL.' },

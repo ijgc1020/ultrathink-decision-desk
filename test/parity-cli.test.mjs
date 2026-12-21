@@ -268,19 +268,18 @@ test('P1-7a: MCP stdio bridge enforces concurrency <= 8, clean EOF drain, 1 MiB 
   assert.deepEqual(asyncIds, Array.from({ length: 16 }, (_, i) => i + 1));
 });
 
-function runCli(args, env = {}, stubFetch = null) {
+function runCli(args, env = {}, stubFetch = null, stdinInput = undefined) {
+  const spawnOpts = {
+    encoding: 'utf8',
+    env: { ULTRATHINK_BASE_URL: origin, ULTRATHINK_API_KEY: '', X402_PAYMENT_SIGNATURE: '', ULTRATHINK_TOOLSET: '', ...env },
+    ...(stdinInput !== undefined ? { input: stdinInput } : {}),
+  };
   if (stubFetch) {
     const entry = new URL('../bin/cli.mjs', import.meta.url);
     const script = `globalThis.fetch = ${stubFetch}; await import(${JSON.stringify(entry.href)});`;
-    return spawnSync(process.execPath, ['--input-type=module', '--eval', script, cliPath, ...args], {
-      encoding: 'utf8',
-      env: { ULTRATHINK_BASE_URL: origin, ULTRATHINK_API_KEY: '', X402_PAYMENT_SIGNATURE: '', ...env },
-    });
+    return spawnSync(process.execPath, ['--input-type=module', '--eval', script, cliPath, ...args], spawnOpts);
   }
-  return spawnSync(process.execPath, [cliPath, ...args], {
-    encoding: 'utf8',
-    env: { ULTRATHINK_BASE_URL: origin, ULTRATHINK_API_KEY: '', X402_PAYMENT_SIGNATURE: '', ...env },
-  });
+  return spawnSync(process.execPath, [cliPath, ...args], spawnOpts);
 }
 
 test('P1-7b: CLI catches mcp startup errors, fixes flag-eating bug, rejects trailing args, supports --version and new flags', () => {
@@ -349,4 +348,228 @@ test('P1-7b: CLI catches mcp startup errors, fixes flag-eating bug, rejects trai
   const qWeb = runCli(['quote', 'web-extract', 'https://example.com', '--max-chars', '3000', '--json'], {}, quoteFetch);
   assert.equal(qWeb.status, 0, qWeb.stderr);
   assert.equal(JSON.parse(qWeb.stdout).request.params.max_chars, 3000);
+});
+
+test('Streamable HTTP 2025-11-25 headers, SSE parsing, and package mcpName metadata', async () => {
+  assert.equal(pkg.mcpName, 'io.github.ijgc1020/ultrathink-api-gateway');
+
+  const seenHeaders = [];
+  const sseBody = [
+    ': keepalive',
+    '',
+    'event: message',
+    'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}',
+    '',
+    'event: message',
+    'data: {"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"equity_due_diligence"}]}}',
+    '',
+  ].join('\n');
+
+  const c = new UltrathinkClient({
+    baseUrl: origin,
+    apiKey: '',
+    paymentSignature: '',
+    fetch: async (_url, init) => {
+      seenHeaders.push(init.headers);
+      return new Response(sseBody, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+      });
+    },
+  });
+
+  const tools = await c.listTools();
+  assert.deepEqual(tools, [{ name: 'equity_due_diligence' }]);
+  assert.equal(seenHeaders.length, 1);
+  const h = new Headers(seenHeaders[0]);
+  assert.equal(h.get('accept'), 'application/json, text/event-stream');
+  assert.equal(h.get('mcp-protocol-version'), '2025-11-25');
+  assert.equal(h.get('content-type'), 'application/json');
+  assert.equal(Object.keys(seenHeaders[0]).filter(k => k.toLowerCase() === 'accept').length, 1);
+
+  // Rejects malformed or mismatched SSE responses
+  for (const badSse of [
+    'event: message\ndata: {bad json\n\n',
+    'event: message\ndata: {"jsonrpc":"2.0","id":999,"result":{"tools":[]}}\n\n',
+    ': comment only\n\n',
+  ]) {
+    const badClient = new UltrathinkClient({
+      baseUrl: origin,
+      apiKey: '',
+      paymentSignature: '',
+      fetch: async () => new Response(badSse, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    });
+    await assert.rejects(badClient.listTools(), /MCP/);
+  }
+});
+
+test('Scoped vertical toolset routing, ULTRATHINK_TOOLSET env var, validation, and listTools cache isolation', async () => {
+  const seenUrls = [];
+  const mockFetch = async (url, init) => {
+    seenUrls.push(url);
+    const req = JSON.parse(init.body);
+    return Response.json({ jsonrpc: '2.0', id: req.id, result: { tools: [{ name: 'tool_' + url }] } });
+  };
+
+  // Default & 'all' preserve /mcp
+  await new UltrathinkClient({ baseUrl: origin, apiKey: '', paymentSignature: '', fetch: mockFetch }).listTools();
+  await new UltrathinkClient({ baseUrl: origin, apiKey: '', paymentSignature: '', toolset: 'all', fetch: mockFetch }).listTools();
+  assert.equal(seenUrls[0], origin + '/mcp');
+  assert.equal(seenUrls[1], origin + '/mcp');
+
+  // Single vertical toolsets route to /mcp/<toolset>
+  for (const vertical of ['desk', 'sec', 'markets', 'crypto', 'eu', 'web', 'DESK']) {
+    const client = new UltrathinkClient({ baseUrl: origin, apiKey: '', paymentSignature: '', toolset: vertical, fetch: mockFetch });
+    assert.equal(client.toolset, vertical.toLowerCase());
+    await client.listTools();
+    assert.equal(seenUrls.at(-1), origin + '/mcp/' + vertical.toLowerCase());
+  }
+
+  // Comma-separated toolsets route to /mcp?toolset=... and deduplicate cleanly
+  const multi = new UltrathinkClient({ baseUrl: origin, apiKey: '', paymentSignature: '', toolset: 'sec, markets, sec', fetch: mockFetch });
+  assert.equal(multi.toolset, 'sec,markets');
+  await multi.listTools();
+  assert.equal(seenUrls.at(-1), origin + '/mcp?toolset=sec,markets');
+
+  const dupSingle = new UltrathinkClient({ baseUrl: origin, apiKey: '', paymentSignature: '', toolset: 'sec,sec', fetch: mockFetch });
+  assert.equal(dupSingle.toolset, 'sec');
+  await dupSingle.listTools();
+  assert.equal(seenUrls.at(-1), origin + '/mcp/sec');
+
+  // ULTRATHINK_TOOLSET env var fallback & explicit override
+  const prevEnv = process.env.ULTRATHINK_TOOLSET;
+  try {
+    process.env.ULTRATHINK_TOOLSET = 'crypto';
+    const fromEnv = new UltrathinkClient({ baseUrl: origin, apiKey: '', paymentSignature: '', fetch: mockFetch });
+    assert.equal(fromEnv.toolset, 'crypto');
+    await fromEnv.listTools();
+    assert.equal(seenUrls.at(-1), origin + '/mcp/crypto');
+
+    const explicitAll = new UltrathinkClient({ baseUrl: origin, apiKey: '', paymentSignature: '', toolset: 'all', fetch: mockFetch });
+    await explicitAll.listTools();
+    assert.equal(seenUrls.at(-1), origin + '/mcp');
+  } finally {
+    if (prevEnv === undefined) delete process.env.ULTRATHINK_TOOLSET;
+    else process.env.ULTRATHINK_TOOLSET = prevEnv;
+  }
+
+  // Rejects path traversal, query injection, invalid tokens, and contradictory 'all,desk'
+  for (const bad of ['../admin', 'desk?foo=bar', 'desk#x', 'desk/sec', 'all,desk', 'desk,', ',desk', 'desk\n', 42]) {
+    assert.throws(() => new UltrathinkClient({ baseUrl: origin, toolset: bad }), TypeError);
+  }
+  const mut = new UltrathinkClient({ baseUrl: origin, apiKey: '', paymentSignature: '', fetch: mockFetch });
+  mut.toolset = '../evil';
+  await assert.rejects(mut.listTools(), TypeError);
+
+  // toolsCacheTtlMs isolates cache by resolved toolset endpoint
+  let cacheFetches = 0;
+  const cached = new UltrathinkClient({
+    baseUrl: origin,
+    apiKey: '',
+    paymentSignature: '',
+    toolset: 'desk',
+    toolsCacheTtlMs: 5000,
+    fetch: async (url, init) => {
+      cacheFetches++;
+      const req = JSON.parse(init.body);
+      return Response.json({ jsonrpc: '2.0', id: req.id, result: { tools: [{ name: url }] } });
+    },
+  });
+  const d1 = await cached.listTools();
+  const d2 = await cached.listTools();
+  assert.equal(cacheFetches, 1);
+  assert.equal(d1[0].name, origin + '/mcp/desk');
+  assert.equal(d2[0].name, origin + '/mcp/desk');
+  cached.toolset = 'sec';
+  const s1 = await cached.listTools();
+  assert.equal(cacheFetches, 2);
+  assert.equal(s1[0].name, origin + '/mcp/sec');
+
+  // startMcpStdioBridge forwards toolset option and 2025-11-25 headers
+  const bridgeSeen = [];
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const stderr = new PassThrough();
+  const bridge = startMcpStdioBridge({
+    baseUrl: origin,
+    apiKey: '',
+    paymentSignature: '',
+    toolset: 'desk',
+    input,
+    output,
+    stderr,
+    fetch: async (url, init) => {
+      bridgeSeen.push({ url, headers: new Headers(init.headers) });
+      const req = JSON.parse(init.body);
+      return Response.json({ jsonrpc: '2.0', id: req.id, result: { tools: [{ name: 'desk_tool' }] } });
+    },
+  });
+  const outChunks = [];
+  output.on('data', d => outChunks.push(d.toString('utf8')));
+  input.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) + '\n');
+  await bridge.drained;
+  assert.equal(bridgeSeen.length, 1);
+  assert.equal(bridgeSeen[0].url, origin + '/mcp/desk');
+  assert.equal(bridgeSeen[0].headers.get('accept'), 'application/json, text/event-stream');
+  assert.equal(bridgeSeen[0].headers.get('mcp-protocol-version'), '2025-11-25');
+  assert.equal(JSON.parse(outChunks.join('').trim()).result.tools[0].name, 'desk_tool');
+});
+
+test('CLI supports --toolset and ULTRATHINK_TOOLSET on mcp and tools, and rejects malformed --toolset args', () => {
+  const mcpStub = `async (url, init) => {
+    const req = JSON.parse(init.body);
+    return Response.json({
+      jsonrpc: '2.0',
+      id: req.id,
+      result: {
+        tools: [{
+          name: url,
+          description: (init.headers['mcp-protocol-version'] || '') + '|' + (init.headers.accept || ''),
+        }],
+      },
+    });
+  }`;
+  const reqLine = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) + '\n';
+
+  // mcp --toolset desk
+  const rDesk = runCli(['mcp', '--toolset', 'desk', '--free'], {}, mcpStub, reqLine);
+  assert.equal(rDesk.status, 0, rDesk.stderr);
+  const deskTool = JSON.parse(rDesk.stdout.trim()).result.tools[0];
+  assert.equal(deskTool.name, origin + '/mcp/desk');
+  assert.equal(deskTool.description, '2025-11-25|application/json, text/event-stream');
+
+  // mcp --toolset=sec,markets
+  const rMulti = runCli(['mcp', '--toolset=sec,markets'], {}, mcpStub, reqLine);
+  assert.equal(rMulti.status, 0, rMulti.stderr);
+  assert.equal(JSON.parse(rMulti.stdout.trim()).result.tools[0].name, origin + '/mcp?toolset=sec,markets');
+
+  // Bare --toolset eu (implicit mcp)
+  const rBare = runCli(['--toolset', 'eu'], {}, mcpStub, reqLine);
+  assert.equal(rBare.status, 0, rBare.stderr);
+  assert.equal(JSON.parse(rBare.stdout.trim()).result.tools[0].name, origin + '/mcp/eu');
+
+  // ULTRATHINK_TOOLSET env var on mcp
+  const rEnv = runCli(['mcp'], { ULTRATHINK_TOOLSET: 'markets' }, mcpStub, reqLine);
+  assert.equal(rEnv.status, 0, rEnv.stderr);
+  assert.equal(JSON.parse(rEnv.stdout.trim()).result.tools[0].name, origin + '/mcp/markets');
+
+  // tools --toolset desk --free --json
+  const rTools = runCli(['tools', '--toolset', 'desk', '--free', '--json'], {}, mcpStub);
+  assert.equal(rTools.status, 0, rTools.stderr);
+  const toolsJson = JSON.parse(rTools.stdout);
+  assert.equal(toolsJson[0].name, origin + '/mcp/desk');
+
+  // Rejects flag-eating, missing values, duplicates, and invalid toolset names
+  for (const badArgs of [
+    ['mcp', '--toolset'],
+    ['mcp', '--toolset', '--free'],
+    ['mcp', '--toolset='],
+    ['mcp', '--toolset', 'desk', '--toolset', 'sec'],
+    ['mcp', '--toolset', '../evil'],
+    ['tools', '--toolset', '--json'],
+    ['tools', '--toolset', 'all,desk'],
+  ]) {
+    const r = runCli(badArgs, {}, mcpStub, '');
+    assert.equal(r.status, 1, 'Expected failure for ' + badArgs.join(' '));
+  }
 });

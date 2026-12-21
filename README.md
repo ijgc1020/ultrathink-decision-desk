@@ -2,13 +2,138 @@
 
 [![Checked by What Agents Buy](https://whatagentsbuy.com/badge/api.eurocompliancestudio.com.svg)](https://whatagentsbuy.com/s/api.eurocompliancestudio.com?utm_source=badge) [![ijgc1020/ultrathink-decision-desk MCP server](https://glama.ai/mcp/servers/ijgc1020/ultrathink-decision-desk/badges/score.svg)](https://glama.ai/mcp/servers/ijgc1020/ultrathink-decision-desk) [![npm version](https://img.shields.io/npm/v/ultrathink-decision-desk.svg)](https://www.npmjs.com/package/ultrathink-decision-desk)
 
-A Node.js 18+ command line, JavaScript client with TypeScript declarations, and local stdio bridge for the [Ultrathink gateway](https://eurocompliancestudio.com/benchmarks). There are no runtime package dependencies.
+Zero-dependency Node.js 18+ MCP server bridge, CLI, and TypeScript SDK for the [Ultrathink Agent Decision Desk](https://eurocompliancestudio.com/benchmarks) — 41 read-only edge tools spanning SEC XBRL/Form 4 filings, Polymarket & Kalshi order books, token risk indicators, EU company registry/VAT checks, and clean web-to-markdown extraction.
 
-Browse the tools, check the quality score, or test online with [MCP Inspector](https://glama.ai/mcp/inspector) on the [Glama MCP server listing](https://glama.ai/mcp/servers/ijgc1020/ultrathink-decision-desk).
+[![Add to Cursor](https://img.shields.io/badge/Add%20to%20Cursor-MCP%20Server-000000?style=for-the-badge)](https://cursor.com/en/install-mcp?name=ultrathink-desk&config=eyJ1cmwiOiJodHRwczovL2FwaS5ldXJvY29tcGxpYW5jZXN0dWRpby5jb20vbWNwL2Rlc2sifQ%3D%3D) [![Add to VS Code](https://img.shields.io/badge/Add%20to%20VS%20Code-MCP%20Server-007ACC?style=for-the-badge)](https://vscode.dev/redirect/mcp/install?name=ultrathink-desk&config=%7B%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fapi.eurocompliancestudio.com%2Fmcp%2Fdesk%22%7D)
+
+## Quick Install
+
+**Claude Code** (Streamable HTTP `2025-11-25`, core Decision Desk toolset):
+```sh
+claude mcp add --transport http ultrathink https://api.eurocompliancestudio.com/mcp/desk
+```
+
+**Codex**:
+```sh
+codex mcp add ultrathink --url https://api.eurocompliancestudio.com/mcp/desk
+```
+
+**Zero-config npm stdio bridge** (Claude Desktop, Windsurf, Cline, Zed — no git or build step):
+```sh
+# All 41 tools
+npx -y ultrathink-decision-desk mcp
+
+# Core Decision Desk toolset (cuts agent context token overhead by up to 85%)
+npx -y ultrathink-decision-desk mcp --toolset desk
+```
+
+Browse all 41 tools, check the quality score, or test online with [MCP Inspector](https://glama.ai/mcp/inspector) on the [Glama MCP server listing](https://glama.ai/mcp/servers/ijgc1020/ultrathink-decision-desk).
+
+## Scoped Vertical Toolsets (`--toolset`)
+
+The bridge and SDK speak **MCP Streamable HTTP `2025-11-25`** (`Accept: application/json, text/event-stream` and `MCP-Protocol-Version: 2025-11-25`). Pass `--toolset <name>`, set `ULTRATHINK_TOOLSET`, or pass `{ toolset }` to `UltrathinkClient` / `startMcpStdioBridge` to load only the vertical your agent needs (up to 85% smaller context):
+
+| Toolset | MCP Route | Focus |
+| --- | --- | --- |
+| `all` (default) | `/mcp` | All 41 live read-only tools |
+| `desk` | `/mcp/desk` | Core Agent Decision Desk bundle (SEC, Polymarket/Kalshi, token risk, EU KYB/VAT, web extract) |
+| `sec` | `/mcp/sec` | SEC EDGAR XBRL fundamentals & Form 4/5 insider filings |
+| `markets` | `/mcp/markets` | Polymarket CLOB depth, slippage & Kalshi comparisons |
+| `crypto` | `/mcp/crypto` | Solana & EVM token liquidity, holder, contract & tax checks |
+| `eu` | `/mcp/eu` | EU company registries (FR, PL, CZ, NO, BR, GLOBAL) & VIES VAT verification |
+| `web` | `/mcp/web` | Clean HTML-to-Markdown, Open Graph & heading extraction |
+| `sec,markets` | `/mcp?toolset=sec,markets` | Comma-separated multi-vertical combination |
+
+Desktop stdio config (Claude Desktop, Windsurf, Cline, Zed):
+
+```json
+{
+  "mcpServers": {
+    "ultrathink-decision-desk": {
+      "command": "npx",
+      "args": ["-y", "ultrathink-decision-desk", "mcp", "--toolset", "desk", "--free"]
+    }
+  }
+}
+```
+
+Clients with direct remote HTTP MCP support can connect to `https://api.eurocompliancestudio.com/mcp/desk` (scoped) or `https://api.eurocompliancestudio.com/mcp` (all 41 tools).
+
+## Install the SDK
+
+```sh
+npm install ultrathink-decision-desk
+```
+
+Save this as `example.mjs` and run `node example.mjs`. Empty credential options keep flagship requests on the free public demo route.
+
+```js
+import { UltrathinkClient, createOpenAITools, createAnthropicTools } from 'ultrathink-decision-desk';
+
+const desk = new UltrathinkClient({ apiKey: '', paymentSignature: '', toolset: 'desk' });
+const result = await desk.equityDD('NVDA');
+if (!result.ok) throw new Error('Gateway HTTP ' + result.status);
+console.log(result.data.fundamentals, result.data.cluster_summary);
+
+const { tools, execute } = createOpenAITools(desk);
+console.log(tools.map(tool => tool.function.name));
+const lookup = await execute('company_compliance_dd', { company: 'Mistral', country: 'FR' });
+console.log(lookup.status, lookup.data.findings);
+
+const anthropic = createAnthropicTools(desk);
+console.log(anthropic.tools.map(tool => tool.name));
+```
+
+The six core Decision Desk function schemas are exported in both OpenAI (`createOpenAITools`) and Anthropic Messages API (`createAnthropicTools`) formats with a shared `execute` dispatcher.
+
+### Runnable Starter Kits (`examples/`)
+
+Ready-to-run starters (zero API keys required for dry-run demo checks):
+
+- [`examples/claude-agent-sdk.mjs`](./examples/claude-agent-sdk.mjs) — Anthropic Claude tool-use loop with `createAnthropicTools`
+- [`examples/openai-agents-sdk.mjs`](./examples/openai-agents-sdk.mjs) — OpenAI function-calling loop with `createOpenAITools`
+- [`examples/dual-protocol-quote.mjs`](./examples/dual-protocol-quote.mjs) — Inspect both x402 v2 (`PAYMENT-REQUIRED`, Base & Solana USDC) and MPP (`WWW-Authenticate: Payment`, Tempo Mainnet USDC.e) challenges without spending funds
+
+### MCP Discovery (SEP-1649) and Resources
+
+Inspect the gateway's [SEP-1649 MCP Server Card](https://api.eurocompliancestudio.com/.well-known/mcp/server-card.json) anonymously, or list scoped tools and read-only MCP resources over Streamable HTTP JSON-RPC:
+
+```js
+const desk = new UltrathinkClient({ apiKey: '', paymentSignature: '', toolset: 'desk' });
+const card = await desk.serverCard();
+const mcpTools = await desk.listTools();
+const resources = await desk.listResources();
+const contents = await desk.readResource(resources[0].uri);
+```
+
+## Try the public examples
+
+Run these from a terminal with Node.js and npm. The `--free` flag disables API and payment headers even if you have configured credentials.
+
+```sh
+npx -y ultrathink-decision-desk equity NVDA --free
+npx -y ultrathink-decision-desk prediction bitcoin --free
+npx -y ultrathink-decision-desk token So11111111111111111111111111111111111111112 solana --free
+npx -y ultrathink-decision-desk compliance Mistral FR --free
+npx -y ultrathink-decision-desk web https://example.com --free
+npx -y ultrathink-decision-desk tools --toolset desk --free
+npx -y ultrathink-decision-desk actors SEC Form 4 --json
+npx -y ultrathink-decision-desk bench
+```
+
+Add `--json` for machine-readable results. HTTP errors produce a nonzero exit code. The benchmark always omits credentials. It makes three requests to each of five demos and records response status, elapsed time through body download, and observed cache labels. A first request can already be cached.
+
+| Command | What to examine |
+| --- | --- |
+| `equity` | SEC facts in `fundamentals` and insider activity in `cluster_summary`. Check the reported `period_end`, balance-sheet point-in-time labels (`cash_period_end`, `debt_period_end`, `shares_period_end`), and any XBRL lag before using the figures. |
+| `prediction` | One Polymarket market, order-book depth, slippage estimates and a possible Kalshi comparison. Supports `--slug` or `--market-id` for exact markets. Prices are indicative. Contract equivalence and simultaneous fills are unverified. |
+| `token` | Available liquidity, holder, contract and tax indicators. Check source coverage for the chosen chain. |
+| `compliance` | Company registry matches, source status and applicable French notice checks. Supports `--domain` for optional website checks. A registry match alone does not establish identity or financial standing. |
+| `web` | Extracted Markdown, headings, Open Graph metadata and a token estimate. Supports `--max-chars` (500–50000). |
 
 ## Check a result before using it
 
-A filing lookup, its price quote and a payment receipt answer different questions. Start with a free result. The following commands require Node.js and npm. Run them in a terminal that supports pipes.
+A filing lookup, its price quote and a payment receipt answer different questions. Start with a free result in a terminal that supports pipes:
 
 ```sh
 npx -y ultrathink-decision-desk equity NVDA --free --json | npx -y ultrathink-decision-desk verify --json
@@ -46,31 +171,6 @@ await writeFile('nvda.csv', csv);
 - One filing can contain several rows. A transaction filter can narrow the exported rows while the summary still covers all parsed transactions. Summing rounded row values can also differ by a cent from a total rounded once.
 - For spreadsheet imports, the converter replaces embedded line breaks and control characters with spaces and prefixes formula-like text with an apostrophe. Use the original JSON for the exact text and checksum.
 
-## Try the public examples
-
-Run these from a terminal with Node.js and npm. The `--free` flag disables the API and payment headers even if you have configured credentials.
-
-```sh
-npx -y ultrathink-decision-desk equity NVDA --free
-npx -y ultrathink-decision-desk prediction bitcoin --free
-npx -y ultrathink-decision-desk token So11111111111111111111111111111111111111112 solana --free
-npx -y ultrathink-decision-desk compliance Mistral FR --free
-npx -y ultrathink-decision-desk web https://example.com --free
-npx -y ultrathink-decision-desk tools --free
-npx -y ultrathink-decision-desk actors SEC Form 4 --json
-npx -y ultrathink-decision-desk bench
-```
-
-Add `--json` for machine-readable results. HTTP errors produce a nonzero exit code. The benchmark always omits credentials. It makes three requests to each of five demos and records response status, elapsed time through body download, and observed cache labels. A first request can already be cached.
-
-| Command | What to examine |
-| --- | --- |
-| `equity` | SEC facts in `fundamentals` and insider activity in `cluster_summary`. Check the reported `period_end`, balance-sheet point-in-time labels (`cash_period_end`, `debt_period_end`, `shares_period_end`), and any XBRL lag before using the figures. |
-| `prediction` | One Polymarket market, order-book depth, slippage estimates and a possible Kalshi comparison. Supports `--slug` or `--market-id` for exact markets. Prices are indicative. Contract equivalence and simultaneous fills are unverified. |
-| `token` | Available liquidity, holder, contract and tax indicators. Check source coverage for the chosen chain. |
-| `compliance` | Company registry matches, source status and applicable French notice checks. Supports `--domain` for optional website checks. A registry match alone does not establish identity or financial standing. |
-| `web` | Extracted Markdown, headings, Open Graph metadata and a token estimate. Supports `--max-chars` (500–50000). |
-
 ## Find an Apify Actor
 
 Run `actors` to list the directory, or add search words in any order. Try `actors EU VAT`, `actors secUserAgent` or `actors ultrathink-labs/sec-edgar-insider-clusters`. The SDK returns the same data with `await desk.listActors('SEC Form 4')`. A valid search with no matches returns an empty `actors` array and `count: 0`.
@@ -78,69 +178,6 @@ Run `actors` to list the directory, or add search words in any order. Try `actor
 Each search gets the complete `/actors.json` snapshot from your configured gateway. Search terms stay local. The request omits cookies, API keys and payment signatures. Viewing the directory is free and starts no Actor runs.
 
 Check `as_of` for the UTC snapshot date. The `FREE` plan can charge per event. A flat rate applies across plans. A null `start_usd` means no separate start event was listed. Check the linked Store price, OpenAPI inputs and spending limit before authorizing a run.
-
-## Install the SDK
-
-```sh
-npm install ultrathink-decision-desk
-```
-
-Save this as `example.mjs` and run `node example.mjs`. Empty credential options keep the request on the public demo.
-
-```js
-import { UltrathinkClient, createOpenAITools, createAnthropicTools } from 'ultrathink-decision-desk';
-
-const desk = new UltrathinkClient({ apiKey: '', paymentSignature: '' });
-const result = await desk.equityDD('NVDA');
-if (!result.ok) throw new Error('Gateway HTTP ' + result.status);
-console.log(result.data.fundamentals, result.data.cluster_summary);
-
-const { tools, execute } = createOpenAITools(desk);
-console.log(tools.map(tool => tool.function.name));
-const lookup = await execute('company_compliance_dd', { company: 'Mistral', country: 'FR' });
-console.log(lookup.status, lookup.data.findings);
-
-const anthropic = createAnthropicTools(desk);
-console.log(anthropic.tools.map(tool => tool.name));
-```
-
-The six function schemas are provided in both OpenAI (`createOpenAITools`) and Anthropic Messages API (`createAnthropicTools`) formats with a shared `execute` dispatcher.
-
-### Runnable Starter Kits (`examples/`)
-
-Ready-to-run build-time starters (zero API keys required for dry-run demo checks):
-
-- [`examples/claude-agent-sdk.mjs`](./examples/claude-agent-sdk.mjs) — Anthropic Claude tool-use loop with `createAnthropicTools`
-- [`examples/openai-agents-sdk.mjs`](./examples/openai-agents-sdk.mjs) — OpenAI function-calling loop with `createOpenAITools`
-- [`examples/dual-protocol-quote.mjs`](./examples/dual-protocol-quote.mjs) — Inspect both x402 v2 (`PAYMENT-REQUIRED`, Base & Solana USDC) and MPP (`WWW-Authenticate: Payment`, Tempo Mainnet USDC.e) challenges without spending funds
-
-### MCP Discovery (SEP-1649) and Resources
-
-Inspect the gateway's [SEP-1649 MCP Server Card](https://api.eurocompliancestudio.com/.well-known/mcp/server-card.json) anonymously, or list tools and read-only MCP resources over JSON-RPC:
-
-```js
-const card = await desk.serverCard();
-const mcpTools = await desk.listTools();
-const resources = await desk.listResources();
-const contents = await desk.readResource(resources[0].uri);
-```
-
-## Connect a desktop MCP client
-
-Add this server to the client's MCP configuration. The bridge reads newline-delimited JSON-RPC on standard input and writes protocol replies to standard output.
-
-```json
-{
-  "mcpServers": {
-    "ultrathink-decision-desk": {
-      "command": "npx",
-      "args": ["-y", "ultrathink-decision-desk", "mcp", "--free"]
-    }
-  }
-}
-```
-
-Clients with remote HTTP MCP support can connect directly to [the MCP endpoint](https://api.eurocompliancestudio.com/mcp).
 
 ## Registry and VAT lookups
 

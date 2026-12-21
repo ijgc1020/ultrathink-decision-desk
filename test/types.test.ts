@@ -73,22 +73,26 @@ const sampleFundamentals: EquityFundamentals = {
   xbrl_data_stale: false,
 };
 
-const client = new UltrathinkClient({ baseUrl: DEFAULT_BASE_URL, maxRetries: 1 });
+const client = new UltrathinkClient({ baseUrl: DEFAULT_BASE_URL, maxRetries: 1, toolset: 'desk' });
+const _toolset: AssertExact<typeof client.toolset, string> = true;
 const filters: SecFilters = { limit: 5, formType: '4', transactionType: 'buy' };
 const _tickers: Set<string> = DEMO_ALLOWLISTS.tickers;
 const _dd: Promise<UltrathinkResponse> = client.equityDD('NVDA', { ...filters, forcePaid: false });
 const _quote: Promise<PriceQuote> = client.quote('equity-dd', 'NVDA', filters);
 const _actors: Promise<ActorDirectory> = client.listActors('sec');
 const _card: Promise<McpServerCard> = client.serverCard();
+const _tools = client.listTools();
+const _resources = client.listResources();
+const _resource = client.readResource('https://api.eurocompliancestudio.com/actors.json');
 const _receipt: Promise<ResultReceipt> = verifyResult({ ok: true });
 const _csv: Promise<string> = exportTradesCsv({ ok: true });
 const _openai = createOpenAITools(client);
 const _anthropic = createAnthropicTools(client);
-const _bridge = () => startMcpStdioBridge({ client });
+const _bridge = () => startMcpStdioBridge({ client, toolset: 'sec,markets' });
 
 void [
   _f01, _f02, _f03, _f04, _f05, _f06, _f07, _f08, _f09, _f10, _f11, _f12,
   _f13, _f14, _f15, _f16, _f17, _f18, _f19, _f20, _f21, _f22, _f23, _f24,
-  sampleFundamentals, _tickers, _dd, _quote, _actors, _card, _receipt, _csv,
-  _openai, _anthropic, _bridge,
+  sampleFundamentals, _toolset, _tickers, _dd, _quote, _actors, _card, _tools,
+  _resources, _resource, _receipt, _csv, _openai, _anthropic, _bridge,
 ];

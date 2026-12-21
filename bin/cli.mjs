@@ -5,7 +5,7 @@ import { startMcpStdioBridge } from '../src/mcp-bridge.mjs';
 
 const VALUE_FLAGS = new Set([
   '--vat', '--vat-country', '--limit', '--form-type', '--transaction-type',
-  '--domain', '--max-chars', '--slug', '--market-id',
+  '--domain', '--max-chars', '--slug', '--market-id', '--toolset',
 ]);
 
 const rawArgs = process.argv.slice(2);
@@ -132,14 +132,31 @@ function parseWebArgs(values, allowDefault = true) {
   return { url, options };
 }
 
+function parseMcpArgs(values, usage) {
+  const opts = {};
+  for (let i = 0; i < values.length; i++) {
+    const arg = values[i];
+    if (arg === '--toolset' || arg.startsWith('--toolset=')) {
+      const val = arg === '--toolset' ? values[++i] : arg.slice('--toolset='.length);
+      if ('toolset' in opts || !val?.trim() || val.startsWith('-')) {
+        throw new Error('Provide one value for --toolset.');
+      }
+      opts.toolset = val;
+    } else {
+      throw new Error(usage);
+    }
+  }
+  return opts;
+}
+
 function printHelp() {
   console.log(`
 Ultrathink Agent Decision Desk CLI & MCP Bridge (v${CLIENT_VERSION})
 Edge Gateway: https://api.eurocompliancestudio.com
 
 USAGE:
-  ultrathink-decision-desk                  Start stdio MCP bridge (41 tools for Claude/Cursor/Windsurf)
-  ultrathink-decision-desk mcp              Start stdio MCP bridge explicitly
+  ultrathink-decision-desk [--toolset NAME] Start stdio MCP bridge (41 tools for Claude/Cursor/Windsurf)
+  ultrathink-decision-desk mcp [--toolset NAME]  Start stdio MCP bridge explicitly (desk|sec|markets|crypto|eu|web|all)
   ultrathink-decision-desk actors [words]   Search Apify listings locally for free. Starts no runs.
   ultrathink-decision-desk verify           Check a saved result's checksum offline via stdin
   ultrathink-decision-desk trades-csv       Read SEC result JSON from stdin and write CSV offline
@@ -152,7 +169,7 @@ USAGE:
   ultrathink-decision-desk compliance <CO> [CC] [--domain URL]  Registry search (free sample: Mistral FR)
   ultrathink-decision-desk compliance --vat NUMBER --vat-country CC  VIES lookup on full route
   ultrathink-decision-desk web <URL> [--max-chars N]  Clean HTML-to-Markdown + OG + H1-H3 + tokens (Free: eurocompliancestudio.com)
-  ultrathink-decision-desk tools            List all 41 live MCP tools on the edge gateway
+  ultrathink-decision-desk tools [--toolset NAME]  List live MCP tools on the edge gateway
   ultrathink-decision-desk bench            Measure 3 requests per public demo with observed cache status
   ultrathink-decision-desk --version        Print CLI version
 
@@ -162,9 +179,11 @@ SEC FLAGS after ticker (including quote):
   --transaction-type TYPE                   Code or label. P includes private purchases.
 
 FLAGS & ENV:
+  --toolset NAME                            Scope MCP tools (desk, sec, markets, crypto, eu, web, all, or comma-separated)
   --json                                    Print the structured response as JSON
   --free                                    Ignore configured API and payment headers
   --version, -v                             Print package version
+  ULTRATHINK_TOOLSET                        Default MCP vertical toolset (overridden by --toolset)
   ULTRATHINK_API_KEY                        Optional gateway API key
   X402_PAYMENT_SIGNATURE                    One direct x402 request only. Do not persist or combine with a key.
   ULTRATHINK_BASE_URL                       Override gateway URL (default https://api.eurocompliancestudio.com)
@@ -248,9 +267,10 @@ const render = (res, label) => {
 const options = free || ['bench', 'quote', 'actors'].includes(cmd) ? { apiKey: '', paymentSignature: '', maxRetries: 0 } : {};
 
 async function run() {
-  if (!cmd || cmd === 'mcp') {
-    if (cleanArgs.length > 1) throw new Error('Usage: mcp [--free]');
-    const bridge = startMcpStdioBridge(options);
+  if (!cmd || cmd === 'mcp' || cmd === '--toolset' || cmd.startsWith('--toolset=')) {
+    const mcpArgs = cmd === 'mcp' ? cleanArgs.slice(1) : cleanArgs;
+    const mcpOptions = parseMcpArgs(mcpArgs, 'Usage: mcp [--toolset NAME] [--free]');
+    const bridge = startMcpStdioBridge({ ...options, ...mcpOptions });
     await bridge.drained;
     return;
   }
@@ -342,8 +362,9 @@ async function run() {
     const { url, options: webOptions } = parseWebArgs(cleanArgs.slice(1), !client.paymentSignature);
     render(await client.webExtract(url, webOptions), 'web-extract');
   } else if (cmd === 'tools') {
-    if (cleanArgs.length > 1) throw new Error('Usage: tools [--free] [--json]');
-    const tools = await client.listTools();
+    const mcpOptions = parseMcpArgs(cleanArgs.slice(1), 'Usage: tools [--toolset NAME] [--free] [--json]');
+    const toolsClient = mcpOptions.toolset ? new UltrathinkClient({ ...options, ...mcpOptions }) : client;
+    const tools = await toolsClient.listTools();
     if (asJson) {
       console.log(JSON.stringify(tools, null, 2));
     } else {
@@ -390,7 +411,7 @@ async function run() {
 try {
   await run();
 } catch (err) {
-  if (asJson && cmd !== 'trades-csv' && cmd && cmd !== 'mcp') {
+  if (asJson && cmd !== 'trades-csv' && cmd && cmd !== 'mcp' && cmd !== '--toolset' && !cmd.startsWith('--toolset=')) {
     console.log(JSON.stringify({ ok: false, code: err?.code || 'REQUEST_FAILED', error: err.message }));
   } else {
     console.error('Error: ' + err.message);
