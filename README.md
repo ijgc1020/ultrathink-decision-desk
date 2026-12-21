@@ -106,6 +106,14 @@ console.log(anthropic.tools.map(tool => tool.name));
 
 The six function schemas are provided in both OpenAI (`createOpenAITools`) and Anthropic Messages API (`createAnthropicTools`) formats with a shared `execute` dispatcher.
 
+### Runnable Starter Kits (`examples/`)
+
+Ready-to-run build-time starters (zero API keys required for dry-run demo checks):
+
+- [`examples/claude-agent-sdk.mjs`](./examples/claude-agent-sdk.mjs) — Anthropic Claude tool-use loop with `createAnthropicTools`
+- [`examples/openai-agents-sdk.mjs`](./examples/openai-agents-sdk.mjs) — OpenAI function-calling loop with `createOpenAITools`
+- [`examples/dual-protocol-quote.mjs`](./examples/dual-protocol-quote.mjs) — Inspect both x402 v2 (`PAYMENT-REQUIRED`, Base & Solana USDC) and MPP (`WWW-Authenticate: Payment`, Tempo Mainnet USDC.e) challenges without spending funds
+
 ### MCP Discovery (SEP-1649) and Resources
 
 Inspect the gateway's [SEP-1649 MCP Server Card](https://api.eurocompliancestudio.com/.well-known/mcp/server-card.json) anonymously, or list tools and read-only MCP resources over JSON-RPC:
