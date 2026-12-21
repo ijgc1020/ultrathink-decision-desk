@@ -91,15 +91,29 @@ export interface SecFilters {
 }
 export interface EquityFundamentals {
   status: string;
-  period_end: string | null;
-  latest_annual_report_date: string | null;
-  xbrl_data_stale: boolean | null;
-  xbrl_filing_lag_days: number | null;
+  accounting_standard: string | null;
   revenue_latest_usd: number | null;
+  revenue_period_start: string | null;
+  revenue_period_end: string | null;
+  revenue_yoy_pct: number | null;
+  net_income_latest_usd: number | null;
+  net_income_period_start: string | null;
+  net_income_period_end: string | null;
+  operating_income_period_start: string | null;
+  operating_income_period_end: string | null;
   operating_margin_pct: number | null;
+  cash_and_equivalents_usd: number | null;
   cash_period_end: string | null;
+  long_term_debt_usd: number | null;
   debt_period_end: string | null;
+  shares_outstanding: number | null;
   shares_period_end: string | null;
+  period_end: string | null;
+  latest_annual_filing_form: string | null;
+  latest_annual_filing_date: string | null;
+  latest_annual_report_date: string | null;
+  xbrl_filing_lag_days: number | null;
+  xbrl_data_stale: boolean | null;
   [key: string]: unknown;
 }
 export interface QuoteRequest {

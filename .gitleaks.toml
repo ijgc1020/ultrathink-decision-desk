@@ -1,0 +1,4 @@
+title = "ultrathink-decision-desk gitleaks configuration"
+
+[extend]
+useDefault = true

@@ -52,6 +52,7 @@ jobs:
           }
           EOF
       - run: npm test
+      - run: npm run check:types
 
   pack:
     needs: test

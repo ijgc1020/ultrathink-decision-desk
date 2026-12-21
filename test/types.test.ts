@@ -1,0 +1,94 @@
+import {
+  DEFAULT_BASE_URL,
+  DEMO_ALLOWLISTS,
+  UltrathinkClient,
+  createAnthropicTools,
+  createOpenAITools,
+  exportTradesCsv,
+  startMcpStdioBridge,
+  verifyResult,
+  type ActorDirectory,
+  type EquityFundamentals,
+  type McpServerCard,
+  type PriceQuote,
+  type ResultReceipt,
+  type SecFilters,
+  type UltrathinkResponse,
+} from 'ultrathink-decision-desk';
+
+type AssertExact<T, U> = [T] extends [U] ? ([U] extends [T] ? true : never) : never;
+
+// Verify all 24 SecResult.fundamentals fields match gateway OpenAPI v4.8.0/v4.9.0 exactly.
+// Because EquityFundamentals includes an index signature, any missing field resolves to `unknown`
+// and fails AssertExact immediately under `tsc --noEmit --strict`.
+const _f01: AssertExact<EquityFundamentals['status'], string> = true;
+const _f02: AssertExact<EquityFundamentals['accounting_standard'], string | null> = true;
+const _f03: AssertExact<EquityFundamentals['revenue_latest_usd'], number | null> = true;
+const _f04: AssertExact<EquityFundamentals['revenue_period_start'], string | null> = true;
+const _f05: AssertExact<EquityFundamentals['revenue_period_end'], string | null> = true;
+const _f06: AssertExact<EquityFundamentals['revenue_yoy_pct'], number | null> = true;
+const _f07: AssertExact<EquityFundamentals['net_income_latest_usd'], number | null> = true;
+const _f08: AssertExact<EquityFundamentals['net_income_period_start'], string | null> = true;
+const _f09: AssertExact<EquityFundamentals['net_income_period_end'], string | null> = true;
+const _f10: AssertExact<EquityFundamentals['operating_income_period_start'], string | null> = true;
+const _f11: AssertExact<EquityFundamentals['operating_income_period_end'], string | null> = true;
+const _f12: AssertExact<EquityFundamentals['operating_margin_pct'], number | null> = true;
+const _f13: AssertExact<EquityFundamentals['cash_and_equivalents_usd'], number | null> = true;
+const _f14: AssertExact<EquityFundamentals['cash_period_end'], string | null> = true;
+const _f15: AssertExact<EquityFundamentals['long_term_debt_usd'], number | null> = true;
+const _f16: AssertExact<EquityFundamentals['debt_period_end'], string | null> = true;
+const _f17: AssertExact<EquityFundamentals['shares_outstanding'], number | null> = true;
+const _f18: AssertExact<EquityFundamentals['shares_period_end'], string | null> = true;
+const _f19: AssertExact<EquityFundamentals['period_end'], string | null> = true;
+const _f20: AssertExact<EquityFundamentals['latest_annual_filing_form'], string | null> = true;
+const _f21: AssertExact<EquityFundamentals['latest_annual_filing_date'], string | null> = true;
+const _f22: AssertExact<EquityFundamentals['latest_annual_report_date'], string | null> = true;
+const _f23: AssertExact<EquityFundamentals['xbrl_filing_lag_days'], number | null> = true;
+const _f24: AssertExact<EquityFundamentals['xbrl_data_stale'], boolean | null> = true;
+
+const sampleFundamentals: EquityFundamentals = {
+  status: 'ok',
+  accounting_standard: 'US-GAAP',
+  revenue_latest_usd: 130_497_000_000,
+  revenue_period_start: '2025-01-27',
+  revenue_period_end: '2026-01-25',
+  revenue_yoy_pct: 114.2,
+  net_income_latest_usd: 72_880_000_000,
+  net_income_period_start: '2025-01-27',
+  net_income_period_end: '2026-01-25',
+  operating_income_period_start: '2025-01-27',
+  operating_income_period_end: '2026-01-25',
+  operating_margin_pct: 62.4,
+  cash_and_equivalents_usd: 8_589_000_000,
+  cash_period_end: '2026-01-25',
+  long_term_debt_usd: 8_463_000_000,
+  debt_period_end: '2026-01-25',
+  shares_outstanding: 24_477_000_000,
+  shares_period_end: '2026-02-19',
+  period_end: '2026-01-25',
+  latest_annual_filing_form: '10-K',
+  latest_annual_filing_date: '2026-02-26',
+  latest_annual_report_date: '2026-01-25',
+  xbrl_filing_lag_days: 32,
+  xbrl_data_stale: false,
+};
+
+const client = new UltrathinkClient({ baseUrl: DEFAULT_BASE_URL, maxRetries: 1 });
+const filters: SecFilters = { limit: 5, formType: '4', transactionType: 'buy' };
+const _tickers: Set<string> = DEMO_ALLOWLISTS.tickers;
+const _dd: Promise<UltrathinkResponse> = client.equityDD('NVDA', { ...filters, forcePaid: false });
+const _quote: Promise<PriceQuote> = client.quote('equity-dd', 'NVDA', filters);
+const _actors: Promise<ActorDirectory> = client.listActors('sec');
+const _card: Promise<McpServerCard> = client.serverCard();
+const _receipt: Promise<ResultReceipt> = verifyResult({ ok: true });
+const _csv: Promise<string> = exportTradesCsv({ ok: true });
+const _openai = createOpenAITools(client);
+const _anthropic = createAnthropicTools(client);
+const _bridge = () => startMcpStdioBridge({ client });
+
+void [
+  _f01, _f02, _f03, _f04, _f05, _f06, _f07, _f08, _f09, _f10, _f11, _f12,
+  _f13, _f14, _f15, _f16, _f17, _f18, _f19, _f20, _f21, _f22, _f23, _f24,
+  sampleFundamentals, _tickers, _dd, _quote, _actors, _card, _receipt, _csv,
+  _openai, _anthropic, _bridge,
+];
