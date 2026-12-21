@@ -113,6 +113,7 @@ function isForbiddenHost(hostname) {
     return false;
   }
   if (h === 'localhost' || h === 'metadata.google.internal' || h === 'metadata.goog' ||
+      h === 'localtest.me' || h === 'lvh.me' || h === 'vcap.me' ||
       h.endsWith('.localhost') || h.endsWith('.local') ||
       h.endsWith('.internal') || h.endsWith('.home.arpa') || h.endsWith('.metadata.goog') ||
       h.endsWith('.nip.io') || h.endsWith('.sslip.io') || h.endsWith('.xip.io') ||
