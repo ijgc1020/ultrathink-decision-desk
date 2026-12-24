@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { UltrathinkClient, createOpenAITools, verifyResult } from '../index.mjs';
-import { paymentResult, readQuote } from '../src/payment.mjs';
+import { parseMppChallenge, paymentResult, readQuote } from '../src/payment.mjs';
 import { parseResultJson } from '../src/result-json.mjs';
 
 function mulberry32(seed) {
@@ -27,7 +27,8 @@ test('Fuzz: readQuote & paymentResult reject 400 seeded malformed payment header
   const endpoint = { method: 'GET', path: '/v1/x402/equity-dd', params: { ticker: 'NVDA' } };
   for (let i = 0; i < 400; i++) {
     const hdrVal = randStr(rng, alpha, 140);
-    const headers = new Headers({ 'payment-required': hdrVal, 'payment-response': hdrVal });
+    const headers = new Headers({ 'payment-required': hdrVal, 'payment-response': hdrVal, 'www-authenticate': 'Payment ' + hdrVal });
+    assert.equal(parseMppChallenge('Payment ' + hdrVal, 'https://api.eurocompliancestudio.com/v1/x402/equity-dd', '20000'), null);
     try {
       const q = readQuote({ x402Version: i % 3, accepts: i % 2 ? [] : [hdrVal] }, headers, endpoint);
       assert.equal(typeof q, 'object');

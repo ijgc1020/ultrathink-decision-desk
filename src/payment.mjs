@@ -1,8 +1,11 @@
-/** Parse public x402 v2 offers and gateway receipts. Never return a raw payment header. */
+/** Parse public x402 v2 & Tempo MPP offers and gateway receipts. Never return a raw payment header. */
 const BASE = 'eip155:8453';
 const SOLANA = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp';
+const TEMPO = 'eip155:4217';
+const TEMPO_CHAIN_ID = 4217;
 const BASE_USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
 const SOL_USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+const TEMPO_USDC_E = '0x20c000000000000000000000b9537d11c60e8b50';
 const warning = 'Payment outcome unknown. Check the transaction with your payment provider before retrying.';
 
 export function unknownPayment() {
@@ -38,6 +41,12 @@ function publicExtra(raw) {
   return Object.keys(clean).length ? clean : undefined;
 }
 
+function formatAtomicUsdc(amount) {
+  const digits = amount.padStart(7, '0');
+  const fraction = digits.slice(-6).replace(/0+$/, '').padEnd(2, '0');
+  return digits.slice(0, -6) + '.' + fraction;
+}
+
 function offer(row) {
   if (!row || row.scheme !== 'exact' || typeof row.amount !== 'string' ||
       !/^[1-9]\d{0,17}$/.test(row.amount) || typeof row.payTo !== 'string') return null;
@@ -45,13 +54,58 @@ function offer(row) {
     /^0x[0-9a-f]{40}$/i.test(row.payTo);
   const sol = row.network === SOLANA && row.asset === SOL_USDC && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(row.payTo);
   if (!base && !sol) return null;
-  const digits = row.amount.padStart(7, '0');
-  const fraction = digits.slice(-6).replace(/0+$/, '').padEnd(2, '0');
   const extra = publicExtra(row.extra);
   return {
     network: row.network, asset: row.asset, payTo: row.payTo, amountAtomic: row.amount,
-    amountUsdc: digits.slice(0, -6) + '.' + fraction,
+    amountUsdc: formatAtomicUsdc(row.amount),
     ...(extra ? { extra } : {}),
+  };
+}
+
+export function parseMppChallenge(headerValue, endpoint, expectedAmountAtomic = null) {
+  if (typeof headerValue !== 'string' || headerValue.length > 16384 || typeof endpoint !== 'string') return null;
+  const trimmed = headerValue.trim();
+  if (!/^Payment\s+/i.test(trimmed)) return null;
+  let expectedHost;
+  try { expectedHost = new URL(endpoint).hostname.toLowerCase(); } catch { return null; }
+  const params = Object.create(null);
+  const rest = trimmed.replace(/^Payment\s+/i, '');
+  let pos = 0;
+  const re = /([a-zA-Z][a-zA-Z0-9_-]*)="((?:\\.|[^"\\])*)"/g;
+  for (const m of rest.matchAll(re)) {
+    const gap = rest.slice(pos, m.index).trim();
+    if (pos > 0 && gap !== ',') return null;
+    if (pos === 0 && gap !== '') return null;
+    const key = m[1];
+    if (key in params || key === '__proto__' || key === 'constructor' || key === 'prototype') return null;
+    params[key] = m[2].replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    pos = m.index + m[0].length;
+  }
+  if (pos === 0 || rest.slice(pos).trim() !== '') return null;
+  if (params.method !== 'tempo' || params.intent !== 'charge') return null;
+  if (!params.realm || params.realm.toLowerCase() !== expectedHost) return null;
+  if (!params.id || !/^[A-Za-z0-9_-]{16,128}$/.test(params.id)) return null;
+  if (params.expires && !Number.isFinite(Date.parse(params.expires))) return null;
+  const req = decode(params.request);
+  if (!req || typeof req !== 'object' || Array.isArray(req)) return null;
+  if (typeof req.amount !== 'string' || !/^[1-9]\d{0,17}$/.test(req.amount)) return null;
+  if (expectedAmountAtomic && req.amount !== expectedAmountAtomic) return null;
+  if (typeof req.currency !== 'string' || req.currency.toLowerCase() !== TEMPO_USDC_E) return null;
+  if (typeof req.recipient !== 'string' || !/^0x[0-9a-f]{40}$/i.test(req.recipient)) return null;
+  if (req.methodDetails?.chainId !== TEMPO_CHAIN_ID) return null;
+  return {
+    protocol: 'mpp',
+    method: 'tempo',
+    intent: 'charge',
+    chainId: TEMPO_CHAIN_ID,
+    network: TEMPO,
+    asset: req.currency,
+    payTo: req.recipient,
+    amountAtomic: req.amount,
+    amountUsdc: formatAtomicUsdc(req.amount),
+    realm: params.realm,
+    challengeId: params.id,
+    ...(params.expires ? { expires: params.expires } : {}),
   };
 }
 
@@ -75,7 +129,8 @@ export function readQuote(body, headers, endpoint) {
     const value = headers.get(name);
     if (value !== null && JSON.stringify(publicOffers(decode(value), endpoint)) !== expected) return null;
   }
-  return { status: 'quote', offers };
+  const mppOffer = parseMppChallenge(headers.get('www-authenticate'), endpoint, offers[0].amountAtomic);
+  return mppOffer ? { status: 'quote', offers, mppOffers: [mppOffer] } : { status: 'quote', offers };
 }
 
 function atomic(value) {

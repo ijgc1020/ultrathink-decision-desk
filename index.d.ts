@@ -84,6 +84,20 @@ export interface PriceOffer {
   amountUsdc: string;
   extra?: Record<string, string | number | boolean>;
 }
+export interface MppOffer {
+  protocol: 'mpp';
+  method: 'tempo';
+  intent: 'charge';
+  chainId: number;
+  network: string;
+  asset: string;
+  payTo: string;
+  amountAtomic: string;
+  amountUsdc: string;
+  realm: string;
+  challengeId: string;
+  expires?: string;
+}
 export interface SecFilters {
   limit?: number;
   formType?: '4' | '4/A' | '5' | '5/A';
@@ -143,9 +157,10 @@ export interface PriceQuote {
   product: QuoteProduct;
   status: 'quote';
   offers: PriceOffer[];
+  mppOffers?: MppOffer[];
 }
 export type PaymentResult =
-  | { status: 'quote'; offers: PriceOffer[]; request: QuoteRequest }
+  | { status: 'quote'; offers: PriceOffer[]; mppOffers?: MppOffer[]; request: QuoteRequest }
   | { status: 'gateway_reported'; network: string; transaction: string; amountUsdc: string }
   | { status: 'rejected' | 'not_settled' | 'unknown'; message: string };
 

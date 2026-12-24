@@ -161,3 +161,41 @@ test('CLI quote never attaches ambient credentials and prints decimal USDC', () 
   assert.equal(JSON.parse(r.stdout).offers[0].amountUsdc, '0.02');
   assert.ok(!(r.stdout + r.stderr).includes(secret));
 });
+
+test('quote parses dual-protocol Tempo MPP WWW-Authenticate challenge and rejects spoofed/mismatched MPP headers', async () => {
+  const path = '/v1/x402/equity-dd';
+  const body = challenge(path, [base, sol]);
+  const b64u = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const tempoReq = b64u({
+    amount: '20000',
+    currency: '0x20C000000000000000000000b9537d11c60E8b50',
+    methodDetails: { chainId: 4217 },
+    recipient: base.payTo,
+  });
+  const wwwValid = `Payment id="challengeId1234567890abcdef", realm="gateway.invalid", method="tempo", intent="charge", request="${tempoReq}", expires="2026-12-25T00:00:00.000Z"`;
+  const q = await client(async () => Response.json(body, {
+    status: 402,
+    headers: { 'payment-required': encode(body), 'www-authenticate': wwwValid },
+  })).quote('equity-dd', 'AMD');
+  assert.equal(q.offers.length, 2);
+  assert.equal(q.mppOffers?.length, 1);
+  assert.equal(q.mppOffers[0].protocol, 'mpp');
+  assert.equal(q.mppOffers[0].network, 'eip155:4217');
+  assert.equal(q.mppOffers[0].amountUsdc, '0.02');
+  assert.equal(q.mppOffers[0].payTo, base.payTo);
+  assert.equal(q.mppOffers[0].realm, 'gateway.invalid');
+
+  // Spoofed realm, mismatched price, wrong chainId, or wrong asset MUST be discarded (fail closed)
+  for (const badWww of [
+    wwwValid.replace('gateway.invalid', 'evil.example'),
+    `Payment id="challengeId1234567890abcdef", realm="gateway.invalid", method="tempo", intent="charge", request="${b64u({ amount: '999999', currency: '0x20C000000000000000000000b9537d11c60E8b50', methodDetails: { chainId: 4217 }, recipient: base.payTo })}"`,
+    `Payment id="challengeId1234567890abcdef", realm="gateway.invalid", method="tempo", intent="charge", request="${b64u({ amount: '20000', currency: '0x20C000000000000000000000b9537d11c60E8b50', methodDetails: { chainId: 1 }, recipient: base.payTo })}"`,
+    `Payment id="short", realm="gateway.invalid", method="tempo", intent="charge", request="${tempoReq}"`,
+  ]) {
+    const q2 = await client(async () => Response.json(body, {
+      status: 402,
+      headers: { 'payment-required': encode(body), 'www-authenticate': badWww },
+    })).quote('equity-dd', 'AMD');
+    assert.equal(q2.mppOffers, undefined);
+  }
+});

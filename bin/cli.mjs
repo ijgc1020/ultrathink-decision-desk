@@ -200,6 +200,9 @@ function printOffers(payment) {
   for (const offer of payment.offers) {
     console.log('  ' + offer.amountUsdc + ' USDC on ' + offer.network + ' to ' + offer.payTo);
   }
+  for (const mpp of payment.mppOffers || []) {
+    console.log('  ' + mpp.amountUsdc + ' USDC.e on ' + mpp.network + ' (Tempo MPP charge) to ' + mpp.payTo);
+  }
 }
 
 function printActors(result) {
