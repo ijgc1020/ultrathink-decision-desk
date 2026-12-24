@@ -97,7 +97,7 @@ function isForbiddenHost(hostname) {
     if ((g[0] & 0xff00) === 0xff00) return true; // multicast
     if (prefixZero(6)) return true; // ::/96 deprecated IPv4-compatible / loopback
     if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true; // discard 100::/64
-    if (g[0] === 0x2001 && g[1] === 0x0000) return true; // Teredo
+    if (g[0] === 0x2001 && (g[1] === 0x0000 || g[1] === 0x0db8 || g[1] === 0x0002 || (g[1] & 0xfff0) === 0x0010 || (g[1] & 0xfff0) === 0x0020)) return true; // Teredo, doc 2001:db8::/32, benchmark 2001:2::/48, ORCHID
     if (prefixZero(5) && g[5] === 0xffff) {
       return isForbiddenIPv4(g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff);
     }
@@ -105,6 +105,7 @@ function isForbiddenHost(hostname) {
       return isForbiddenIPv4(g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff);
     }
     if (g[0] === 0x0064 && g[1] === 0xff9b) {
+      if (g[2] === 1) return true; // RFC 8215 local-use NAT64 64:ff9b:1::/48
       return isForbiddenIPv4(g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff);
     }
     if (g[0] === 0x2002) {
@@ -114,8 +115,8 @@ function isForbiddenHost(hostname) {
   }
   if (h === 'localhost' || h === 'metadata.google.internal' || h === 'metadata.goog' ||
       h === 'localtest.me' || h === 'lvh.me' || h === 'vcap.me' ||
-      h.endsWith('.localhost') || h.endsWith('.local') ||
-      h.endsWith('.internal') || h.endsWith('.home.arpa') || h.endsWith('.metadata.goog') ||
+      h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.lan') ||
+      h.endsWith('.internal') || h.endsWith('.arpa') || h.endsWith('.metadata.goog') ||
       h.endsWith('.nip.io') || h.endsWith('.sslip.io') || h.endsWith('.xip.io') ||
       h.endsWith('.localtest.me') || h.endsWith('.lvh.me') || h.endsWith('.vcap.me') ||
       !h.includes('.')) {

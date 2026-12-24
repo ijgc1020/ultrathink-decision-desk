@@ -2,6 +2,7 @@ import readline from 'node:readline';
 import { UltrathinkClient } from './client.mjs';
 
 const MAX_CONCURRENCY = 8;
+const MAX_QUEUE_DEPTH = 128;
 const MAX_LINE_BYTES = 1024 * 1024;
 
 /**
@@ -127,6 +128,26 @@ export function startMcpStdioBridge(options = {}) {
   }
 
   rl.on('line', (line) => {
+    if (queue.length >= MAX_QUEUE_DEPTH) {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let reqId = null;
+      if (line.length <= MAX_LINE_BYTES) {
+        try {
+          const msg = JSON.parse(trimmed);
+          if (msg && typeof msg === 'object' && !Array.isArray(msg)) {
+            if (typeof msg.method === 'string' && !('id' in msg)) return; // JSON-RPC 2.0 notification: MUST NOT reply
+            if (typeof msg.id === 'string' || Number.isSafeInteger(msg.id)) reqId = msg.id;
+          }
+        } catch { /* fall through with id: null */ }
+      }
+      output.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: reqId,
+        error: { code: -32000, message: 'Bridge overloaded: pending request queue cap exceeded' },
+      }) + '\n');
+      return;
+    }
     queue.push(line);
     pump();
   });

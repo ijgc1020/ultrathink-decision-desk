@@ -29,6 +29,8 @@ function redirectError() {
   return Object.assign(new Error('Gateway redirect blocked.'), { code: 'REDIRECT_BLOCKED' });
 }
 
+const UTF8_DEC = new TextDecoder('utf-8');
+
 export async function fetchBoundedText(fetchImpl, url, init = {}, maxBytes = MAX_RESPONSE_BYTES) {
   const targetUrl = new URL(url).href;
   const res = await fetchImpl(targetUrl, {
@@ -37,7 +39,7 @@ export async function fetchBoundedText(fetchImpl, url, init = {}, maxBytes = MAX
     redirect: 'error',
     referrerPolicy: 'no-referrer',
   });
-  if (!res || res.redirected || (res.url && res.url !== targetUrl)) {
+  if (!res || res.redirected || (res.status >= 300 && res.status < 400) || (res.url && res.url !== targetUrl)) {
     await res?.body?.cancel?.().catch(() => {});
     throw redirectError();
   }
@@ -50,10 +52,11 @@ export async function fetchBoundedText(fetchImpl, url, init = {}, maxBytes = MAX
     const reader = res.body.getReader();
     const chunks = [];
     let total = 0;
+    let completed = false;
     try {
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) { completed = true; break; }
         if (!value) continue;
         const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
         total += bytes.byteLength;
@@ -64,6 +67,7 @@ export async function fetchBoundedText(fetchImpl, url, init = {}, maxBytes = MAX
         chunks.push(bytes);
       }
     } finally {
+      if (!completed) await reader.cancel().catch(() => {});
       reader.releaseLock?.();
     }
     const merged = new Uint8Array(total);
@@ -72,7 +76,7 @@ export async function fetchBoundedText(fetchImpl, url, init = {}, maxBytes = MAX
       merged.set(chunk, offset);
       offset += chunk.byteLength;
     }
-    return { res, text: new TextDecoder('utf-8').decode(merged) };
+    return { res, text: UTF8_DEC.decode(merged) };
   }
   const text = await res.text();
   if (byteLength(text) > maxBytes) throw tooLargeError();

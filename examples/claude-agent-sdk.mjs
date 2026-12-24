@@ -17,7 +17,7 @@ if (!process.env.ANTHROPIC_API_KEY) {
   const nvda = await executeTool('equity_due_diligence', { ticker: 'NVDA' });
   console.log('Live NVDA SEC XBRL + Form 4 check:', {
     verdict: nvda.data?.verdict,
-    revenue_usd: nvda.data?.fundamentals?.annual_revenue_usd ?? nvda.data?.fundamentals?.revenue_usd,
+    revenue_usd: nvda.data?.fundamentals?.revenue_latest_usd ?? null,
     receipt_sha256: nvda.data?.receipt_sha256?.slice(0, 16),
   });
   process.exit(0);
