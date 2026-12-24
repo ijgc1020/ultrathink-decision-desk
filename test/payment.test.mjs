@@ -185,12 +185,19 @@ test('quote parses dual-protocol Tempo MPP WWW-Authenticate challenge and reject
   assert.equal(q.mppOffers[0].payTo, base.payTo);
   assert.equal(q.mppOffers[0].realm, 'gateway.invalid');
 
-  // Spoofed realm, mismatched price, wrong chainId, or wrong asset MUST be discarded (fail closed)
+  // Spoofed realm, mismatched price, wrong chainId, case-colliding params, non-ISO expires, duplicate JSON keys, or ReDoS payload MUST fail closed cleanly
+  const dupReq = Buffer.from(`{"amount":"999999","amount":"20000","currency":"0x20C000000000000000000000b9537d11c60E8b50","methodDetails":{"chainId":4217},"recipient":"${base.payTo}"}`).toString('base64url');
+  const redosHdr = ('Payment ' + 'a'.repeat(8000) + '="' + 'b'.repeat(8000)).slice(0, 16384);
+  const t0 = performance.now();
   for (const badWww of [
     wwwValid.replace('gateway.invalid', 'evil.example'),
     `Payment id="challengeId1234567890abcdef", realm="gateway.invalid", method="tempo", intent="charge", request="${b64u({ amount: '999999', currency: '0x20C000000000000000000000b9537d11c60E8b50', methodDetails: { chainId: 4217 }, recipient: base.payTo })}"`,
     `Payment id="challengeId1234567890abcdef", realm="gateway.invalid", method="tempo", intent="charge", request="${b64u({ amount: '20000', currency: '0x20C000000000000000000000b9537d11c60E8b50', methodDetails: { chainId: 1 }, recipient: base.payTo })}"`,
     `Payment id="short", realm="gateway.invalid", method="tempo", intent="charge", request="${tempoReq}"`,
+    `${wwwValid}, ID="evilChallengeId1234567890"`,
+    wwwValid.replace('2026-12-25T00:00:00.000Z', '1'),
+    `Payment id="challengeId1234567890abcdef", realm="gateway.invalid", method="tempo", intent="charge", request="${dupReq}"`,
+    redosHdr,
   ]) {
     const q2 = await client(async () => Response.json(body, {
       status: 402,
@@ -198,4 +205,5 @@ test('quote parses dual-protocol Tempo MPP WWW-Authenticate challenge and reject
     })).quote('equity-dd', 'AMD');
     assert.equal(q2.mppOffers, undefined);
   }
+  assert.ok(performance.now() - t0 < 50, 'parseMppChallenge must stay strictly O(N) on 16 KiB adversarial headers');
 });

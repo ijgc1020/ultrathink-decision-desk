@@ -62,6 +62,57 @@ function offer(row) {
   };
 }
 
+const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
+const AUTH_PARAM_STICKY_RE = /([a-zA-Z][a-zA-Z0-9_-]*)="((?:\\.|[^"\\])*)"/y;
+
+function hasRepeatedJsonKeys(raw) {
+  const stack = [];
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '{') stack.push({ keys: new Set(), expectKey: true });
+    else if (ch === '}') stack.pop();
+    else if (ch === '[') stack.push({ keys: null, expectKey: false });
+    else if (ch === ']') stack.pop();
+    else if (ch === '"') {
+      const start = i;
+      for (i++; i < raw.length; i++) {
+        if (raw[i] === '\\') i++;
+        else if (raw[i] === '"') break;
+      }
+      const top = stack[stack.length - 1];
+      if (top?.keys && top.expectKey) {
+        let key;
+        try { key = JSON.parse(raw.slice(start, i + 1)); } catch { return true; }
+        if (top.keys.has(key)) return true;
+        top.keys.add(key);
+        top.expectKey = false;
+      }
+    } else if (ch === ',' && stack[stack.length - 1]?.keys) {
+      stack[stack.length - 1].expectKey = true;
+    }
+  }
+  return false;
+}
+
+function decodeStrictJson(encoded) {
+  if (typeof encoded !== 'string' || encoded.length > 32768) return null;
+  const raw = encoded.trim();
+  if (!raw) return null;
+  const norm = raw.replace(/-/g, '+').replace(/_/g, '/');
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(norm)) return null;
+  if (norm.includes('=') && norm.length % 4 !== 0) return null;
+  const rem = norm.length % 4;
+  if (rem === 1) return null;
+  const padded = rem ? norm + '='.repeat(4 - rem) : norm;
+  try {
+    const bytes = Uint8Array.from(atob(padded), c => c.charCodeAt(0));
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    const parsed = JSON.parse(text);
+    if (hasRepeatedJsonKeys(text)) return null;
+    return parsed;
+  } catch { return null; }
+}
+
 export function parseMppChallenge(headerValue, endpoint, expectedAmountAtomic = null) {
   if (typeof headerValue !== 'string' || headerValue.length > 16384 || typeof endpoint !== 'string') return null;
   const trimmed = headerValue.trim();
@@ -70,23 +121,32 @@ export function parseMppChallenge(headerValue, endpoint, expectedAmountAtomic = 
   try { expectedHost = new URL(endpoint).hostname.toLowerCase(); } catch { return null; }
   const params = Object.create(null);
   const rest = trimmed.replace(/^Payment\s+/i, '');
+  const len = rest.length;
   let pos = 0;
-  const re = /([a-zA-Z][a-zA-Z0-9_-]*)="((?:\\.|[^"\\])*)"/g;
-  for (const m of rest.matchAll(re)) {
-    const gap = rest.slice(pos, m.index).trim();
-    if (pos > 0 && gap !== ',') return null;
-    if (pos === 0 && gap !== '') return null;
-    const key = m[1];
+  let count = 0;
+  while (pos < len) {
+    while (pos < len && (rest.charCodeAt(pos) === 32 || rest.charCodeAt(pos) === 9)) pos++;
+    if (count > 0) {
+      if (rest.charCodeAt(pos) !== 44) return null; // ','
+      pos++;
+      while (pos < len && (rest.charCodeAt(pos) === 32 || rest.charCodeAt(pos) === 9)) pos++;
+    }
+    AUTH_PARAM_STICKY_RE.lastIndex = pos;
+    const m = AUTH_PARAM_STICKY_RE.exec(rest);
+    if (!m) return null;
+    const key = m[1].toLowerCase();
     if (key in params || key === '__proto__' || key === 'constructor' || key === 'prototype') return null;
     params[key] = m[2].replace(/\\"/g, '"').replace(/\\\\/g, '\\');
-    pos = m.index + m[0].length;
+    pos = AUTH_PARAM_STICKY_RE.lastIndex;
+    count++;
+    if (count > 32) return null;
   }
-  if (pos === 0 || rest.slice(pos).trim() !== '') return null;
+  if (count === 0) return null;
   if (params.method !== 'tempo' || params.intent !== 'charge') return null;
   if (!params.realm || params.realm.toLowerCase() !== expectedHost) return null;
   if (!params.id || !/^[A-Za-z0-9_-]{16,128}$/.test(params.id)) return null;
-  if (params.expires && !Number.isFinite(Date.parse(params.expires))) return null;
-  const req = decode(params.request);
+  if (params.expires && (!ISO_UTC_RE.test(params.expires) || !Number.isFinite(Date.parse(params.expires)))) return null;
+  const req = decodeStrictJson(params.request);
   if (!req || typeof req !== 'object' || Array.isArray(req)) return null;
   if (typeof req.amount !== 'string' || !/^[1-9]\d{0,17}$/.test(req.amount)) return null;
   if (expectedAmountAtomic && req.amount !== expectedAmountAtomic) return null;
@@ -112,7 +172,7 @@ export function parseMppChallenge(headerValue, endpoint, expectedAmountAtomic = 
 function publicOffers(body, endpoint) {
   if (body?.x402Version !== 2 || body.resource?.url !== endpoint ||
       body.invalidReason != null || (body.error && body.error !== 'Payment Required') ||
-      !Array.isArray(body.accepts) || !body.accepts.length || body.accepts.length > 2) return null;
+      !Array.isArray(body.accepts) || !body.accepts.length || body.accepts.length > 8) return null;
   const offers = body.accepts.map(offer);
   if (offers.includes(null) || new Set(offers.map(o => o.network)).size !== offers.length ||
       new Set(offers.map(o => o.amountAtomic)).size !== 1) return null;
