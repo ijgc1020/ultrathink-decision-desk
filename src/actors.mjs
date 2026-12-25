@@ -1,7 +1,15 @@
 import { fetchBoundedText, normalizeBaseUrl } from './http.mjs';
 
 const owner = 'ultrathink-labs';
-const text = value => typeof value === 'string' && value.trim() && !/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(value);
+function hasControlOrBidi(str) {
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c <= 0x1f || (c >= 0x7f && c <= 0x9f) || c === 0x061c || c === 0x200e || c === 0x200f ||
+        (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)) return true;
+  }
+  return false;
+}
+const text = value => typeof value === 'string' && value.trim() && !hasControlOrBidi(value);
 const field = value => text(value) && /^[a-z][a-z0-9_]*$/i.test(value);
 const slug = value => text(value) && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value);
 const price = value => Number.isFinite(value) && value >= 0 && value * 1e6 <= Number.MAX_SAFE_INTEGER;

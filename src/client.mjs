@@ -24,7 +24,14 @@ export const DEMO_ALLOWLISTS = Object.freeze({
 const REGISTRY_COUNTRIES = new Set(['FR', 'PL', 'CZ', 'NO', 'BR', 'GLOBAL']);
 const VIES_COUNTRIES = new Set('AT BE BG CY CZ DE DK EE EL ES FI FR HR HU IE IT LT LU LV MT NL PL PT RO SE SI SK XI'.split(' '));
 const vatCode = code => code === 'GR' ? 'EL' : code;
-const CONTROL_CHAR_RE = /[\r\n\x00-\x1f\x7f]/;
+function hasControlChar(str) {
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f) return true;
+  }
+  return false;
+}
+const CONTROL_CHAR_RE = { test: (s) => hasControlChar(String(s ?? '')) };
 
 function isDemoWebUrl(rawUrl, company = false) {
   try {
@@ -70,7 +77,7 @@ function parseIPv6(raw) {
   const right = halves.length === 2 ? parsePart(halves[1]) : [];
   if (halves.length === 1 && left.length !== 8) return null;
   if (halves.length === 2 && left.length + right.length >= 8) return null;
-  const fill = halves.length === 2 ? new Array(8 - left.length - right.length).fill('0') : [];
+  const fill = halves.length === 2 ? Array.from({ length: 8 - left.length - right.length }, () => '0') : [];
   const groups = [...left, ...fill, ...right];
   if (groups.length !== 8) return null;
   const out = [];
@@ -269,7 +276,7 @@ function validateSuccess(path, response, body) {
 }
 
 function requiredText(value, label) {
-  if (typeof value !== 'string' || !value.trim() || /[\u0000-\u001f\u007f]/.test(value)) {
+  if (typeof value !== 'string' || !value.trim() || hasControlChar(value)) {
     throw new TypeError('Provide a nonempty ' + label + '.');
   }
   return value.trim();
@@ -397,7 +404,7 @@ export class UltrathinkClient {
     const h = {
       accept: 'application/json',
       'user-agent': userAgent,
-      ...(extra ?? {}),
+      ...extra,
     };
     const signed = Boolean(direct && paymentSignature);
     if (signed && apiKey) throw new Error('Choose either an API key or a payment signature.');
