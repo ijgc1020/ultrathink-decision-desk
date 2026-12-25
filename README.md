@@ -70,7 +70,7 @@ Save this as `example.mjs` and run `node example.mjs`. Empty credential options 
 ```js
 import { UltrathinkClient, createOpenAITools, createAnthropicTools } from 'ultrathink-decision-desk';
 
-const desk = new UltrathinkClient({ apiKey: '', paymentSignature: '', toolset: 'desk' });
+const desk = new UltrathinkClient({ apiKey: '', paymentSignature: '', paymentAuthorization: '', toolset: 'desk' });
 const result = await desk.equityDD('NVDA');
 if (!result.ok) throw new Error('Gateway HTTP ' + result.status);
 console.log(result.data.fundamentals, result.data.cluster_summary);
@@ -99,7 +99,7 @@ Ready-to-run starters (zero API keys required for dry-run demo checks):
 Inspect the gateway's [SEP-1649 MCP Server Card](https://api.eurocompliancestudio.com/.well-known/mcp/server-card.json) anonymously, or list scoped tools and read-only MCP resources over Streamable HTTP JSON-RPC:
 
 ```js
-const desk = new UltrathinkClient({ apiKey: '', paymentSignature: '', toolset: 'desk' });
+const desk = new UltrathinkClient({ apiKey: '', paymentSignature: '', paymentAuthorization: '', toolset: 'desk' });
 const card = await desk.serverCard();
 const mcpTools = await desk.listTools();
 const resources = await desk.listResources();
@@ -201,7 +201,7 @@ The SDK accepts the same product names. Decimal USDC and atomic amounts are stri
 ```js
 import { UltrathinkClient } from 'ultrathink-decision-desk';
 
-const desk = new UltrathinkClient({ apiKey: '', paymentSignature: '' });
+const desk = new UltrathinkClient({ apiKey: '', paymentSignature: '', paymentAuthorization: '' });
 const quote = await desk.quote('insider-trades', 'NVDA');
 for (const { network, amountUsdc } of quote.offers) {
   console.log(network, amountUsdc, 'USDC');
@@ -216,7 +216,7 @@ For insider trades, use the existing SDK method `insiderTrades` or the command `
 
 ## Access and costs
 
-A regular lookup without credentials can return HTTP 402 and a quote. The CLI exits with an error for the unfulfilled lookup. The client never signs payments or automatically retries. Check the recipient, price and network before authorizing. Use `ULTRATHINK_API_KEY` or a request-specific `X402_PAYMENT_SIGNATURE`. Choose only one method for a direct lookup. An authenticated client selects full routes even for demo inputs. MCP accepts the API key and never receives a payment signature. Requests carrying authorization require HTTPS. Redirects are disabled.
+A regular lookup without credentials can return HTTP 402 and a quote. The CLI exits with an error for the unfulfilled lookup. The client never signs payments or automatically retries. Check the recipient, price and network before authorizing. Use `ULTRATHINK_API_KEY`, a request-specific `X402_PAYMENT_SIGNATURE`, or a request-specific `MPP_PAYMENT_AUTHORIZATION` (Tempo MPP `Authorization: Payment <token>`). Choose only one method for a direct lookup. An authenticated client selects full routes even for demo inputs. MCP accepts the API key and never receives payment credentials. Requests carrying authorization require HTTPS. Redirects are disabled.
 
 Supply a signature only to the process performing the intended request. Do not persist it in a shell profile or desktop configuration. Each client permits one attempt, including timeouts and rejections. Starting another process or creating another client resets that local safeguard. The CLI does not manage wallet nonces.
 

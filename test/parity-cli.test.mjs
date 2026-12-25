@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { spawnSync } from 'node:child_process';
@@ -572,4 +573,204 @@ test('CLI supports --toolset and ULTRATHINK_TOOLSET on mcp and tools, and reject
     const r = runCli(badArgs, {}, mcpStub, '');
     assert.equal(r.status, 1, 'Expected failure for ' + badArgs.join(' '));
   }
+});
+
+test('P2: MCP stdio bridge drops oversized streamed single-line chunks without OOM, enforces UTF-8 byte cap, and respects output backpressure', async () => {
+  // 1) Streamed 4 MiB single line across 64 KiB chunks with NO newline until the end -> -32600 once, zero upstream calls, clean recovery
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const stderr = new PassThrough();
+  let upstreamCalls = 0;
+  const c = new UltrathinkClient({
+    baseUrl: origin,
+    apiKey: '',
+    paymentSignature: '',
+    paymentAuthorization: '',
+    fetch: async () => { upstreamCalls++; return Response.json({ jsonrpc: '2.0', id: 1, result: {} }); },
+  });
+  const bridge = startMcpStdioBridge({ client: c, input, output, stderr });
+  const outChunks = [];
+  output.on('data', d => outChunks.push(d.toString('utf8')));
+
+  const chunk64k = Buffer.alloc(64 * 1024, 0x61); // 64 KiB of 'a'
+  for (let i = 0; i < 64; i++) { // 4 MiB total on one line
+    input.write(chunk64k);
+  }
+  input.write('\n');
+
+  // Multi-byte UTF-8 line: 350_000 4-byte emoji = 700_000 UTF-16 code units (< 1 MiB) but 1_400_000 UTF-8 bytes (> 1 MiB)
+  input.write(Buffer.from('😀'.repeat(350_000) + '\n', 'utf8'));
+
+  // Split CRLF across chunk boundary + split multi-byte UTF-8 char (€ = E2 82 AC) across chunks
+  const euroPrefix = Buffer.from('{"jsonrpc":"2.0","id":"eu-', 'utf8');
+  const euroPart1 = Buffer.from([0xe2, 0x82]);
+  const euroPart2 = Buffer.from([0xac]);
+  const euroSuffix = Buffer.from('","method":"ping"}\r', 'utf8');
+  input.write(Buffer.concat([euroPrefix, euroPart1]));
+  input.write(Buffer.concat([euroPart2, euroSuffix]));
+  input.write('\n');
+  input.end();
+
+  await bridge.drained;
+  assert.equal(upstreamCalls, 0);
+  const frames = outChunks.join('').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(frames.length, 3);
+  assert.equal(frames[0].error?.code, -32600);
+  assert.match(frames[0].error?.message, /1 MiB/);
+  assert.equal(frames[1].error?.code, -32600);
+  assert.match(frames[1].error?.message, /1 MiB/);
+  assert.equal(frames[2].id, 'eu-€');
+  assert.deepEqual(frames[2].result, {});
+
+  // 2) Output backpressure: when output.write() returns false, input is paused, writes wait for 'drain', and bridge.drained waits until flushed
+  const bpInput = new EventEmitter();
+  let pauseCalls = 0;
+  let resumeCalls = 0;
+  bpInput.pause = () => { pauseCalls++; };
+  bpInput.resume = () => { resumeCalls++; };
+
+  const bpOutput = new EventEmitter();
+  const written = [];
+  let blockWrites = true;
+  bpOutput.write = (chunk) => {
+    written.push(chunk);
+    if (blockWrites) {
+      blockWrites = false;
+      return false; // Trigger backpressure on first write
+    }
+    return true;
+  };
+
+  let drainedResolved = false;
+  const bpBridge = startMcpStdioBridge({ client: c, input: bpInput, output: bpOutput, stderr });
+  bpBridge.drained.then(() => { drainedResolved = true; });
+
+  bpInput.emit('data', Buffer.from(
+    JSON.stringify({ jsonrpc: '2.0', id: 101, method: 'ping' }) + '\n' +
+    JSON.stringify({ jsonrpc: '2.0', id: 102, method: 'ping' }) + '\n',
+  ));
+  bpInput.emit('end');
+
+  await new Promise(r => setTimeout(r, 20));
+  assert.ok(pauseCalls >= 1, 'input.pause() must be called when output.write() returns false');
+  assert.equal(written.length, 1, 'second frame must wait for drain rather than hammering backpressured output');
+  assert.equal(drainedResolved, false, 'bridge.drained must not resolve while output is backpressured');
+
+  bpOutput.emit('drain');
+  await bpBridge.drained;
+  assert.equal(drainedResolved, true);
+  assert.equal(written.length, 2);
+  assert.deepEqual(written.map(w => JSON.parse(w).id), [101, 102]);
+  assert.equal(resumeCalls, 0); // input had already ended before drain, so no spurious resume after EOF
+
+  // Verify input.resume() IS called after drain when input has NOT ended yet
+  const bpInput2 = new EventEmitter();
+  let pause2 = 0;
+  let resume2 = 0;
+  bpInput2.pause = () => { pause2++; };
+  bpInput2.resume = () => { resume2++; };
+  const bpOutput2 = new EventEmitter();
+  const written2 = [];
+  let first2 = true;
+  bpOutput2.write = (chunk) => {
+    written2.push(chunk);
+    if (first2) { first2 = false; return false; }
+    return true;
+  };
+  const bpBridge2 = startMcpStdioBridge({ client: c, input: bpInput2, output: bpOutput2, stderr });
+  bpInput2.emit('data', Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 201, method: 'ping' }) + '\n'));
+  assert.equal(pause2, 1);
+  assert.equal(resume2, 0);
+  bpOutput2.emit('drain');
+  assert.equal(resume2, 1, 'input.resume() must be called after drain while input is open');
+  bpInput2.emit('end');
+  await bpBridge2.drained;
+  assert.deepEqual(written2.map(w => JSON.parse(w).id), [201]);
+});
+
+test('Apex v2 MCP Bridge Regressions: bounded pendingWrites under backpressure, post-close chunk halt, and closed-output safety', async () => {
+  const c = new UltrathinkClient({
+    baseUrl: origin,
+    apiKey: '',
+    paymentSignature: '',
+    paymentAuthorization: '',
+    fetch: async () => Response.json({ jsonrpc: '2.0', id: 1, result: {} }),
+  });
+
+  // 1) Bounded pendingWrites: 2,000 ping lines in one chunk while output.write() returns false must cap queued frames <= 256
+  const floodInput = new EventEmitter();
+  floodInput.pause = () => {};
+  floodInput.resume = () => {};
+  const floodOutput = new EventEmitter();
+  const floodWritten = [];
+  let stalled = true;
+  floodOutput.write = (chunk) => {
+    floodWritten.push(chunk);
+    return !stalled;
+  };
+  const floodErr = new PassThrough();
+  const errChunks = [];
+  floodErr.on('data', d => errChunks.push(d.toString('utf8')));
+  const floodBridge = startMcpStdioBridge({ client: c, input: floodInput, output: floodOutput, stderr: floodErr });
+  const bulk = Array.from({ length: 2000 }, (_, i) => JSON.stringify({ jsonrpc: '2.0', id: i + 1, method: 'ping' })).join('\n') + '\n';
+  floodInput.emit('data', Buffer.from(bulk));
+  floodInput.emit('end');
+  assert.equal(floodWritten.length, 1, 'backpressured output must only receive initial frame before drain');
+  stalled = false;
+  floodOutput.emit('drain');
+  await floodBridge.drained;
+  // Upper bound = MAX_PENDING_WRITES (256) + MAX_QUEUE_DEPTH (128) + MAX_CONCURRENCY (8) = 392 << 2000
+  assert.ok(floodWritten.length <= 392, `pendingWrites must stay bounded, wrote ${floodWritten.length}`);
+  assert.match(errChunks.join(''), /backpressure cap reached/);
+
+  // 2) Calling bridge.close() inside 'line' listener immediately halts remaining lines in the SAME chunk
+  const closeInput = new EventEmitter();
+  closeInput.pause = () => {};
+  closeInput.resume = () => {};
+  const closeOutput = new EventEmitter();
+  const closeWritten = [];
+  closeOutput.write = (chunk) => { closeWritten.push(chunk); return true; };
+  const seenLines = [];
+  const closeBridge = startMcpStdioBridge({ client: c, input: closeInput, output: closeOutput, stderr: new PassThrough() });
+  closeBridge.on('line', (line) => {
+    seenLines.push(line);
+    closeBridge.close();
+  });
+  closeInput.emit('data', Buffer.from(
+    JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) + '\n' +
+    JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }) + '\n' +
+    JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'ping' }) + '\n',
+  ));
+  await closeBridge.drained;
+  assert.equal(seenLines.length, 1);
+  assert.equal(closeWritten.length, 0);
+
+  // 3) Output close/error or throwing output.write() never resumes input and resolves drained cleanly without uncaught exception
+  const deadInput = new EventEmitter();
+  let deadResumes = 0;
+  let deadPauses = 0;
+  deadInput.pause = () => { deadPauses++; };
+  deadInput.resume = () => { deadResumes++; };
+  const deadOutput = new EventEmitter();
+  let calls = 0;
+  deadOutput.write = () => {
+    calls++;
+    if (calls === 1) return false;
+    throw new Error('ERR_STREAM_WRITE_AFTER_END');
+  };
+  const deadBridge = startMcpStdioBridge({ client: c, input: deadInput, output: deadOutput, stderr: new PassThrough() });
+  deadInput.emit('data', Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) + '\n'));
+  deadOutput.emit('close');
+  await deadBridge.drained;
+  assert.equal(deadResumes, 0);
+  assert.ok(deadPauses >= 1);
+
+  const throwInput = new EventEmitter();
+  throwInput.pause = () => {};
+  throwInput.resume = () => {};
+  const throwOutput = new EventEmitter();
+  throwOutput.write = () => { throw new Error('ERR_STREAM_WRITE_AFTER_END'); };
+  const throwBridge = startMcpStdioBridge({ client: c, input: throwInput, output: throwOutput, stderr: new PassThrough() });
+  throwInput.emit('data', Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) + '\n'));
+  await throwBridge.drained;
 });

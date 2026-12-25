@@ -63,7 +63,7 @@ function offer(row) {
 }
 
 const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
-const AUTH_PARAM_STICKY_RE = /([a-zA-Z][a-zA-Z0-9_-]*)="((?:\\.|[^"\\])*)"/y;
+const AUTH_PARAM_STICKY_RE = /([a-zA-Z][a-zA-Z0-9_-]*)="((?:\\["\\]|[^"\\])*)"/y;
 
 function hasRepeatedJsonKeys(raw) {
   const stack = [];
@@ -115,6 +115,10 @@ function decodeStrictJson(encoded) {
 
 export function parseMppChallenge(headerValue, endpoint, expectedAmountAtomic = null) {
   if (typeof headerValue !== 'string' || headerValue.length > 16384 || typeof endpoint !== 'string') return null;
+  for (let i = 0; i < headerValue.length; i++) {
+    const c = headerValue.charCodeAt(i);
+    if ((c < 0x20 && c !== 0x09) || c === 0x7f) return null;
+  }
   const trimmed = headerValue.trim();
   if (!/^Payment\s+/i.test(trimmed)) return null;
   let expectedHost;
@@ -136,7 +140,7 @@ export function parseMppChallenge(headerValue, endpoint, expectedAmountAtomic = 
     if (!m) return null;
     const key = m[1].toLowerCase();
     if (key in params || key === '__proto__' || key === 'constructor' || key === 'prototype') return null;
-    params[key] = m[2].replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    params[key] = m[2].replace(/\\([\\"])/g, '$1');
     pos = AUTH_PARAM_STICKY_RE.lastIndex;
     count++;
     if (count > 32) return null;
@@ -165,6 +169,7 @@ export function parseMppChallenge(headerValue, endpoint, expectedAmountAtomic = 
     amountUsdc: formatAtomicUsdc(req.amount),
     realm: params.realm,
     challengeId: params.id,
+    ...(params.description ? { description: params.description } : {}),
     ...(params.expires ? { expires: params.expires } : {}),
   };
 }
@@ -199,14 +204,71 @@ function atomic(value) {
   return (whole + fraction.padEnd(6, '0')).replace(/^0+/, '');
 }
 
-export function paymentResult(response, body, signature) {
+function decodeMppReceipt(response, credential) {
+  const mppHeader = response.headers.get('payment-receipt');
+  if (typeof mppHeader !== 'string' || !mppHeader.trim()) return unknownPayment();
+  if (response.headers.get('payment-response') !== null || response.headers.get('x-payment-response') !== null) {
+    return unknownPayment();
+  }
+  const receipt = decodeStrictJson(mppHeader);
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return unknownPayment();
+  if (receipt.status !== 'success' || receipt.method !== 'tempo') return unknownPayment();
+  const ref = receipt.reference;
+  if (typeof ref !== 'string' || !/^0x[0-9a-f]{64}$/i.test(ref)) return unknownPayment();
+  if (receipt.timestamp !== undefined &&
+      (typeof receipt.timestamp !== 'string' || !ISO_UTC_RE.test(receipt.timestamp) || !Number.isFinite(Date.parse(receipt.timestamp)))) {
+    return unknownPayment();
+  }
+  let amountUsdc;
+  if (typeof credential === 'string' && credential.trim()) {
+    const rawToken = credential.trim().replace(/^Payment\s+/i, '');
+    const cred = decodeStrictJson(rawToken);
+    if (!cred || typeof cred !== 'object' || Array.isArray(cred)) return unknownPayment();
+    if (cred.challenge !== undefined) {
+      if (!cred.challenge || typeof cred.challenge !== 'object' || Array.isArray(cred.challenge)) return unknownPayment();
+      if (cred.challenge.method !== undefined && cred.challenge.method !== 'tempo') return unknownPayment();
+      if (cred.challenge.intent !== undefined && cred.challenge.intent !== 'charge') return unknownPayment();
+      if (cred.challenge.request !== undefined) {
+        if (typeof cred.challenge.request !== 'string') return unknownPayment();
+        const req = decodeStrictJson(cred.challenge.request);
+        if (!req || typeof req !== 'object' || Array.isArray(req) ||
+            typeof req.amount !== 'string' || !/^[1-9]\d{0,17}$/.test(req.amount) ||
+            typeof req.currency !== 'string' || req.currency.toLowerCase() !== TEMPO_USDC_E ||
+            req.methodDetails?.chainId !== TEMPO_CHAIN_ID) {
+          return unknownPayment();
+        }
+        amountUsdc = formatAtomicUsdc(req.amount);
+      }
+    }
+    if (cred.payload?.type === 'hash') {
+      if (typeof cred.payload.hash !== 'string' || cred.payload.hash.toLowerCase() !== ref.toLowerCase()) {
+        return unknownPayment();
+      }
+    }
+  }
+  return {
+    status: 'gateway_reported',
+    protocol: 'mpp',
+    method: 'tempo',
+    settled: true,
+    network: TEMPO,
+    reference: ref,
+    txHash: ref,
+    transaction: ref,
+    ...(amountUsdc ? { amountUsdc } : {}),
+    ...(receipt.timestamp ? { timestamp: receipt.timestamp } : {}),
+  };
+}
+
+export function paymentResult(response, body, signature, protocol = null) {
   if (body?.code === 'SETTLEMENT_UNKNOWN' || body?.charged === null || body?.settled === null) return unknownPayment();
   if (!response.ok) {
     if (response.status === 402) {
       const message = typeof body?.error === 'string' ? body.error : '';
-      const step = message.startsWith('Payment settlement failed') ? 'Settlement failed.'
+      const step = message.startsWith('Payment settlement failed') || message.startsWith('MPP settlement failed') ? 'Settlement failed.'
         : message.startsWith('Payment verification rejected') ? 'Payment verification was rejected.'
         : message.startsWith('Invalid payment header') ? 'Invalid x402 payment authorization.'
+        : message.startsWith('Invalid MPP credential') ? 'Invalid MPP payment authorization.'
         : 'The gateway did not accept this payment authorization.';
       return { status: 'rejected', message: step + ' Check the payment before authorizing another request.' };
     }
@@ -215,18 +277,40 @@ export function paymentResult(response, body, signature) {
     }
     return unknownPayment();
   }
+  if (response.status !== 200 || body?.charged === false || body?.settled === false) {
+    return unknownPayment();
+  }
+  if (protocol === 'mpp') {
+    return decodeMppReceipt(response, signature);
+  }
+  if (protocol !== 'x402' && typeof signature === 'string' && /^\s*Payment\s+/i.test(signature)) {
+    return decodeMppReceipt(response, signature);
+  }
   const primary = response.headers.get('payment-response');
   const legacy = response.headers.get('x-payment-response');
-  const receipt = decode(primary || legacy);
+  const mppHeader = response.headers.get('payment-receipt');
   const request = decode(signature);
+  const isX402Request = request?.x402Version === 2;
+  const looksLikeX402 = request !== null && typeof request === 'object' && !Array.isArray(request) &&
+    (request.x402Version !== undefined || request.accepted !== undefined);
+  if (protocol !== 'x402' && mppHeader !== null && primary === null && legacy === null && !looksLikeX402) {
+    return decodeMppReceipt(response, signature);
+  }
+  const receipt = decode(primary || legacy);
   const accepted = offer(request?.accepted);
   const tx = receipt?.transaction;
-  if (response.status !== 200 || body?.charged === false || body?.settled === false ||
-      (primary && legacy && primary !== legacy) || request?.x402Version !== 2 || !accepted ||
+  if (mppHeader !== null || (primary && legacy && primary !== legacy) || !isX402Request || !accepted ||
       receipt?.success !== true || receipt.network !== accepted.network ||
       atomic(receipt.amount_usdc) !== accepted.amountAtomic || typeof tx !== 'string' ||
       !(accepted.network === BASE ? /^0x[0-9a-f]{64}$/i : /^[1-9A-HJ-NP-Za-km-z]{64,88}$/).test(tx)) {
     return unknownPayment();
   }
-  return { status: 'gateway_reported', network: accepted.network, transaction: tx, amountUsdc: accepted.amountUsdc };
+  const result = { status: 'gateway_reported', network: accepted.network, transaction: tx, amountUsdc: accepted.amountUsdc };
+  Object.defineProperties(result, {
+    protocol: { value: 'x402', enumerable: false },
+    settled: { value: true, enumerable: false },
+    txHash: { value: tx, enumerable: false },
+    reference: { value: tx, enumerable: false },
+  });
+  return result;
 }

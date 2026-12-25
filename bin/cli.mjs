@@ -186,6 +186,7 @@ FLAGS & ENV:
   ULTRATHINK_TOOLSET                        Default MCP vertical toolset (overridden by --toolset)
   ULTRATHINK_API_KEY                        Optional gateway API key
   X402_PAYMENT_SIGNATURE                    One direct x402 request only. Do not persist or combine with a key.
+  MPP_PAYMENT_AUTHORIZATION                 One direct Tempo MPP credential token. Do not persist or combine with other auth.
   ULTRATHINK_BASE_URL                       Override gateway URL (default https://api.eurocompliancestudio.com)
 `.trim());
 }
@@ -253,7 +254,9 @@ const render = (res, label) => {
     return;
   }
   if (res.payment?.status === 'gateway_reported') {
-    console.log('Gateway reported ' + res.payment.amountUsdc + ' USDC on ' + res.payment.network +
+    const unit = res.payment.protocol === 'mpp' ? 'USDC.e' : 'USDC';
+    const amountText = res.payment.amountUsdc ? res.payment.amountUsdc + ' ' + unit + ' on ' : 'settlement on ';
+    console.log('Gateway reported ' + amountText + res.payment.network +
       '. Transaction ' + res.payment.transaction);
   } else if (res.payment?.message) {
     console.error(res.payment.message);
@@ -267,7 +270,9 @@ const render = (res, label) => {
   console.log(JSON.stringify(res.data, null, 2));
 };
 
-const options = free || ['bench', 'quote', 'actors'].includes(cmd) ? { apiKey: '', paymentSignature: '', maxRetries: 0 } : {};
+const options = free || ['bench', 'quote', 'actors'].includes(cmd)
+  ? { apiKey: '', paymentSignature: '', paymentAuthorization: '', maxRetries: 0 }
+  : {};
 
 async function run() {
   if (!cmd || cmd === 'mcp' || cmd === '--toolset' || cmd.startsWith('--toolset=')) {
@@ -306,7 +311,7 @@ async function run() {
       cleanArgs.slice(1).some(arg => !arg.trim() || arg.startsWith('-')))) {
     throw new Error('Check command arguments. Quote multiword inputs as one value.');
   }
-  if (client.paymentSignature && ['token', 'prediction', 'web', 'equity', 'insider-trades', 'compliance'].includes(cmd) && cleanArgs.length < 2) {
+  if ((client.paymentSignature || client.paymentAuthorization) && ['token', 'prediction', 'web', 'equity', 'insider-trades', 'compliance'].includes(cmd) && cleanArgs.length < 2) {
     throw new Error('Specify the intended input before using a payment authorization.');
   }
   if (cmd === 'actors') {
@@ -352,17 +357,17 @@ async function run() {
     const ticker = cleanArgs[1] ?? 'NVDA';
     render(await client.equityDD(ticker, parseSecArgs(cleanArgs.slice(2))), `equity-dd ${ticker.toUpperCase()}`);
   } else if (cmd === 'prediction') {
-    const { query, options: predOptions } = parsePredictionArgs(cleanArgs.slice(1), !client.paymentSignature);
+    const { query, options: predOptions } = parsePredictionArgs(cleanArgs.slice(1), !client.paymentSignature && !client.paymentAuthorization);
     render(await client.predictionEdge(query, predOptions), 'prediction-edge');
   } else if (cmd === 'token') {
     const addr = cleanArgs[1] || 'So11111111111111111111111111111111111111112';
     const chain = cleanArgs[2] || '';
     render(await client.tokenVerdict(addr, chain), `token-verdict ${addr.slice(0, 10)}...`);
   } else if (cmd === 'compliance') {
-    const { company, options: companyOptions } = parseCompanyArgs(cleanArgs.slice(1), !client.paymentSignature);
+    const { company, options: companyOptions } = parseCompanyArgs(cleanArgs.slice(1), !client.paymentSignature && !client.paymentAuthorization);
     render(await client.companyComplianceDD(company, companyOptions), 'company-compliance-dd');
   } else if (cmd === 'web') {
-    const { url, options: webOptions } = parseWebArgs(cleanArgs.slice(1), !client.paymentSignature);
+    const { url, options: webOptions } = parseWebArgs(cleanArgs.slice(1), !client.paymentSignature && !client.paymentAuthorization);
     render(await client.webExtract(url, webOptions), 'web-extract');
   } else if (cmd === 'tools') {
     const mcpOptions = parseMcpArgs(cleanArgs.slice(1), 'Usage: tools [--toolset NAME] [--free] [--json]');

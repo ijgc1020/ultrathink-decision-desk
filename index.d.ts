@@ -24,7 +24,12 @@ export interface DeskInput {
   pause(): unknown;
   resume(): unknown;
 }
-export interface DeskOutput { write(chunk: string): unknown }
+export interface DeskOutput {
+  write(chunk: string): unknown;
+  once?(event: string, listener: (...args: any[]) => void): unknown;
+  off?(event: string, listener: (...args: any[]) => void): unknown;
+  removeListener?(event: string, listener: (...args: any[]) => void): unknown;
+}
 export interface DeskBridge {
   readonly drained: Promise<void>;
   close(): void;
@@ -42,6 +47,7 @@ export interface CompanyLookupOptions {
   vatCountry?: string;
   domain?: string;
   forcePaid?: boolean;
+  paymentAuthorization?: string;
 }
 
 export interface PredictionOptions {
@@ -49,6 +55,7 @@ export interface PredictionOptions {
   marketId?: string;
   market_id?: string;
   forcePaid?: boolean;
+  paymentAuthorization?: string;
 }
 
 export declare const DEFAULT_BASE_URL: string;
@@ -65,6 +72,8 @@ export interface UltrathinkClientOptions {
   baseUrl?: string;
   apiKey?: string;
   paymentSignature?: string;
+  /** Optional Tempo MPP credential token sent as `Authorization: Payment <token>` on direct paid requests. */
+  paymentAuthorization?: string;
   userAgent?: string;
   fetch?: DeskFetch;
   timeoutMs?: number;
@@ -96,6 +105,7 @@ export interface MppOffer {
   amountUsdc: string;
   realm: string;
   challengeId: string;
+  description?: string;
   expires?: string;
 }
 export interface SecFilters {
@@ -159,9 +169,32 @@ export interface PriceQuote {
   offers: PriceOffer[];
   mppOffers?: MppOffer[];
 }
+export interface X402PaymentReceipt {
+  status: 'gateway_reported';
+  protocol: 'x402';
+  settled: true;
+  network: string;
+  transaction: string;
+  txHash: string;
+  reference: string;
+  amountUsdc: string;
+}
+export interface MppPaymentReceipt {
+  status: 'gateway_reported';
+  protocol: 'mpp';
+  method: 'tempo';
+  settled: true;
+  network: string;
+  reference: string;
+  txHash: string;
+  transaction: string;
+  amountUsdc?: string;
+  timestamp?: string;
+}
 export type PaymentResult =
   | { status: 'quote'; offers: PriceOffer[]; mppOffers?: MppOffer[]; request: QuoteRequest }
-  | { status: 'gateway_reported'; network: string; transaction: string; amountUsdc: string }
+  | X402PaymentReceipt
+  | MppPaymentReceipt
   | { status: 'rejected' | 'not_settled' | 'unknown'; message: string };
 
 export interface UltrathinkResponse<T = any> {
@@ -264,6 +297,7 @@ export declare class UltrathinkClient {
   baseUrl: string;
   apiKey: string;
   paymentSignature: string;
+  paymentAuthorization: string;
   userAgent: string;
   fetchImpl: DeskFetch;
   timeoutMs: number;
@@ -277,18 +311,18 @@ export declare class UltrathinkClient {
   /** Fetch the public SEP-1649 MCP server card anonymously (`GET /.well-known/mcp/server-card.json`). */
   serverCard(): Promise<McpServerCard>;
   quote<P extends QuoteProduct>(product: P, value: string, options?:
-    P extends 'company-compliance-dd' ? Omit<CompanyLookupOptions, 'forcePaid'> :
+    P extends 'company-compliance-dd' ? Omit<CompanyLookupOptions, 'forcePaid' | 'paymentAuthorization'> :
     P extends 'insider-trades' | 'equity-dd' ? SecFilters :
-    P extends 'prediction-edge' ? Omit<PredictionOptions, 'forcePaid'> :
+    P extends 'prediction-edge' ? Omit<PredictionOptions, 'forcePaid' | 'paymentAuthorization'> :
     P extends 'token-verdict' ? { chain?: string } :
     P extends 'web-extract' ? { maxChars?: number } : Record<string, never>
   ): Promise<PriceQuote>;
-  equityDD(ticker: string, opts?: SecFilters & { forcePaid?: boolean }): Promise<UltrathinkResponse>;
-  insiderTrades(ticker: string, opts?: SecFilters): Promise<UltrathinkResponse>;
+  equityDD(ticker: string, opts?: SecFilters & { forcePaid?: boolean; paymentAuthorization?: string }): Promise<UltrathinkResponse>;
+  insiderTrades(ticker: string, opts?: SecFilters & { paymentAuthorization?: string }): Promise<UltrathinkResponse>;
   predictionEdge(query?: string, opts?: PredictionOptions): Promise<UltrathinkResponse>;
-  tokenVerdict(address: string, chain?: string, opts?: { forcePaid?: boolean }): Promise<UltrathinkResponse>;
+  tokenVerdict(address: string, chain?: string, opts?: { forcePaid?: boolean; paymentAuthorization?: string }): Promise<UltrathinkResponse>;
   companyComplianceDD(company: string, opts?: CompanyLookupOptions): Promise<UltrathinkResponse>;
-  webExtract(url: string, opts?: { maxChars?: number; forcePaid?: boolean }): Promise<UltrathinkResponse>;
+  webExtract(url: string, opts?: { maxChars?: number; forcePaid?: boolean; paymentAuthorization?: string }): Promise<UltrathinkResponse>;
   mcpRequest(payload: Record<string, any>): Promise<any>;
   listTools(): Promise<McpToolDefinition[]>;
   listResources(): Promise<McpResource[]>;

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { UltrathinkClient } from '../index.mjs';
+import { parseMppChallenge, paymentResult } from '../src/payment.mjs';
 
 const origin = 'https://gateway.invalid';
 const base = { network: 'eip155:8453', scheme: 'exact', asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', amount: '20000', payTo: '0x' + 'b'.repeat(40) };
@@ -18,7 +19,7 @@ const receipt = (extra = {}) => ({
   amount_usdc: '0.0200', payer: secret, facilitator: secret, ...extra,
 });
 const client = (fetch, options = {}) => new UltrathinkClient({
-  baseUrl: origin, apiKey: '', paymentSignature: '', fetch, ...options,
+  baseUrl: origin, apiKey: '', paymentSignature: '', paymentAuthorization: '', fetch, ...options,
 });
 const ok = info => Response.json({ company: 'NVIDIA' }, { headers: {
   'payment-response': encode(info), 'x-feedback-code': 'ut-012345abcdef',
@@ -206,4 +207,260 @@ test('quote parses dual-protocol Tempo MPP WWW-Authenticate challenge and reject
     assert.equal(q2.mppOffers, undefined);
   }
   assert.ok(performance.now() - t0 < 50, 'parseMppChallenge must stay strictly O(N) on 16 KiB adversarial headers');
+});
+
+test('P1-11: parseMppChallenge unescapes RFC 9110 quoted-pairs in a single pass', () => {
+  const endpoint = `${origin}/v1/x402/equity-dd`;
+  const b64u = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const tempoReq = b64u({
+    amount: '20000',
+    currency: '0x20C000000000000000000000b9537d11c60E8b50',
+    methodDetails: { chainId: 4217 },
+    recipient: base.payTo,
+  });
+  // realm="a\\b" unescapes to a\b -> rejected against endpoint host
+  const escapedRealm = `Payment id="challengeId1234567890abcdef", realm="a\\\\b", method="tempo", intent="charge", request="${tempoReq}"`;
+  assert.equal(parseMppChallenge(escapedRealm, endpoint, '20000'), null);
+  const trailingBackslashRealm = `Payment id="challengeId1234567890abcdef", realm="gateway.invalid\\\\", method="tempo", intent="charge", request="${tempoReq}"`;
+  assert.equal(parseMppChallenge(trailingBackslashRealm, endpoint, '20000'), null);
+
+  // description="x\\\"y" MUST unescape in single pass to x\"y (backslash + quote)
+  const escapedDesc = `Payment id="challengeId1234567890abcdef", realm="gateway.invalid", method="tempo", intent="charge", request="${tempoReq}", description="x\\\\\\"y", expires="2026-12-25T00:00:00.000Z"`;
+  const parsed = parseMppChallenge(escapedDesc, endpoint, '20000');
+  assert.ok(parsed);
+  assert.equal(parsed.description, 'x\\"y');
+  assert.equal(parsed.expires, '2026-12-25T00:00:00.000Z');
+
+  // Escaped backslash right before closing quote must not swallow subsequent parameters
+  const trailingBackslashDesc = `Payment id="challengeId1234567890abcdef", realm="gateway.invalid", method="tempo", intent="charge", request="${tempoReq}", description="trail\\\\", expires="2026-12-25T00:00:00.000Z"`;
+  const parsedTrail = parseMppChallenge(trailingBackslashDesc, endpoint, '20000');
+  assert.ok(parsedTrail);
+  assert.equal(parsedTrail.description, 'trail\\');
+  assert.equal(parsedTrail.expires, '2026-12-25T00:00:00.000Z');
+
+  // Control chars in WWW-Authenticate header fail closed
+  assert.equal(parseMppChallenge(escapedDesc + '\r\nX-Evil: 1', endpoint, '20000'), null);
+});
+
+test('P1-11: paymentResult decodes MPP Payment-Receipt and preserves x402 backward compatibility', () => {
+  const b64u = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const txHash = '0x' + 'a'.repeat(64);
+  const timestamp = '2026-12-25T01:00:00.000Z';
+  const mppReceiptHdr = b64u({ method: 'tempo', reference: txHash, status: 'success', timestamp });
+  const tempoReq = b64u({
+    amount: '20000',
+    currency: '0x20C000000000000000000000b9537d11c60E8b50',
+    methodDetails: { chainId: 4217 },
+    recipient: base.payTo,
+  });
+  const mppCredToken = b64u({
+    challenge: { id: 'challengeId1234567890abcdef', realm: 'gateway.invalid', method: 'tempo', intent: 'charge', request: tempoReq },
+    payload: { type: 'hash', hash: txHash },
+  });
+
+  // 1) Direct MPP Payment-Receipt decoding with Authorization header
+  const mppResp = Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': mppReceiptHdr } });
+  const pr = paymentResult(mppResp, { company: 'AMD' }, 'Payment ' + mppCredToken);
+  assert.equal(pr.status, 'gateway_reported');
+  assert.equal(pr.protocol, 'mpp');
+  assert.equal(pr.method, 'tempo');
+  assert.equal(pr.settled, true);
+  assert.equal(pr.network, 'eip155:4217');
+  assert.equal(pr.reference, txHash);
+  assert.equal(pr.txHash, txHash);
+  assert.equal(pr.transaction, txHash);
+  assert.equal(pr.amountUsdc, '0.02');
+  assert.equal(pr.timestamp, timestamp);
+
+  // 2) Direct MPP Payment-Receipt decoding without credential argument
+  const prNoCred = paymentResult(mppResp, { company: 'AMD' });
+  assert.equal(prNoCred.status, 'gateway_reported');
+  assert.equal(prNoCred.protocol, 'mpp');
+  assert.equal(prNoCred.settled, true);
+  assert.equal(prNoCred.reference, txHash);
+  assert.equal(prNoCred.txHash, txHash);
+  assert.equal(prNoCred.network, 'eip155:4217');
+
+  // 3) Rejects malformed/spoofed/conflicting MPP receipts and cross-protocol mismatches
+  const dupReceiptHdr = Buffer.from(`{"method":"tempo","status":"failed","status":"success","reference":"${txHash}"}`).toString('base64url');
+  for (const [headers, cred] of [
+    [{}, 'Payment ' + mppCredToken],
+    [{ 'payment-receipt': b64u({ method: 'tempo', reference: txHash, status: 'failed' }) }, 'Payment ' + mppCredToken],
+    [{ 'payment-receipt': b64u({ method: 'other', reference: txHash, status: 'success' }) }, 'Payment ' + mppCredToken],
+    [{ 'payment-receipt': b64u({ method: 'tempo', reference: 'not-a-tx', status: 'success' }) }, 'Payment ' + mppCredToken],
+    [{ 'payment-receipt': b64u({ method: 'tempo', reference: txHash, status: 'success', timestamp: 'invalid-date' }) }, 'Payment ' + mppCredToken],
+    [{ 'payment-receipt': dupReceiptHdr }, 'Payment ' + mppCredToken],
+    [{ 'payment-receipt': mppReceiptHdr, 'payment-response': encode(receipt()) }, 'Payment ' + mppCredToken],
+    [{ 'payment-receipt': mppReceiptHdr }, signed()],
+    [{ 'payment-response': encode(receipt()) }, 'Payment ' + mppCredToken],
+    [{ 'payment-receipt': b64u({ method: 'tempo', reference: '0x' + 'f'.repeat(64), status: 'success' }) }, 'Payment ' + mppCredToken],
+  ]) {
+    const bad = paymentResult(Response.json({ company: 'AMD' }, { headers }), { company: 'AMD' }, cred);
+    assert.equal(bad.status, 'unknown');
+  }
+
+  // 4) MPP 402 rejection detail
+  const rejInvalid = paymentResult(Response.json({ error: 'Invalid MPP credential: bad_sig' }, { status: 402 }), { error: 'Invalid MPP credential: bad_sig' }, 'Payment ' + mppCredToken);
+  assert.equal(rejInvalid.status, 'rejected');
+  assert.match(rejInvalid.message, /Invalid MPP payment authorization/);
+  const rejSettle = paymentResult(Response.json({ error: 'MPP settlement failed: reverted' }, { status: 402 }), { error: 'MPP settlement failed: reverted' }, 'Payment ' + mppCredToken);
+  assert.equal(rejSettle.status, 'rejected');
+  assert.match(rejSettle.message, /Settlement failed/);
+
+  // 5) Backward compatibility: x402 paymentResult keeps exact legacy enumerable fields AND exposes normalized properties
+  const x402Pr = paymentResult(ok(receipt()), { company: 'NVIDIA' }, signed());
+  assert.deepEqual(x402Pr, { status: 'gateway_reported', network: base.network, transaction: receipt().transaction, amountUsdc: '0.02' });
+  assert.equal(x402Pr.protocol, 'x402');
+  assert.equal(x402Pr.settled, true);
+  assert.equal(x402Pr.txHash, receipt().transaction);
+  assert.equal(x402Pr.reference, receipt().transaction);
+});
+
+test('P1-11: UltrathinkClient supports constructor and per-call paymentAuthorization with fail-closed validation', async () => {
+  const b64u = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const txHash1 = '0x' + '1'.repeat(64);
+  const txHash2 = '0x' + '2'.repeat(64);
+  const mppReceipt = hash => b64u({ method: 'tempo', reference: hash, status: 'success', timestamp: '2026-12-25T01:15:00.000Z' });
+  const tok1 = b64u({ challenge: { id: 'challengeOne1234567890', method: 'tempo', intent: 'charge' }, payload: { type: 'transaction', signature: '0x76aa' } });
+  const tok2 = b64u({ challenge: { id: 'challengeTwo1234567890', method: 'tempo', intent: 'charge' }, payload: { type: 'transaction', signature: '0x76bb' } });
+
+  // 1) Constructor paymentAuthorization: sends Authorization: Payment <token>, routes demo ticker to /v1/x402/, hidden from JSON, single-use, never sent to MCP or quote
+  let seenAuth = [];
+  const c = client(async (url, init) => {
+    if (url.endsWith('/mcp')) {
+      assert.equal(init.headers['authorization'], undefined);
+      return Response.json({ jsonrpc: '2.0', id: 1, result: { tools: [] } });
+    }
+    if (url.includes('ticker=MSFT')) {
+      assert.equal(init.headers['authorization'], undefined);
+      const qBody = challenge('/v1/x402/equity-dd', [base]);
+      return Response.json(qBody, { status: 402, headers: { 'payment-required': encode(qBody) } });
+    }
+    seenAuth.push({ url, auth: init.headers['authorization'] });
+    return Response.json({ company: 'NVIDIA' }, { headers: { 'payment-receipt': mppReceipt(txHash1) } });
+  }, { paymentAuthorization: '  Payment ' + tok1 + '  ', maxRetries: 2 });
+
+  assert.ok(!JSON.stringify(c).includes(tok1));
+  assert.deepEqual(await c.listTools(), []);
+  assert.equal((await c.quote('equity-dd', 'MSFT')).status, 'quote');
+  const res = await c.equityDD('NVDA');
+  assert.equal(res.ok, true);
+  assert.equal(seenAuth.length, 1);
+  assert.match(seenAuth[0].url, /\/v1\/x402\/equity-dd/);
+  assert.equal(seenAuth[0].auth, 'Payment ' + tok1);
+  assert.equal(res.payment.status, 'gateway_reported');
+  assert.equal(res.payment.protocol, 'mpp');
+  assert.equal(res.payment.settled, true);
+  assert.equal(res.payment.txHash, txHash1);
+  assert.equal(res.payment.network, 'eip155:4217');
+  // Instance-level paymentAuthorization is single-use
+  await assert.rejects(c.equityDD('AMD'), /already attempted/);
+
+  // 2) Per-call paymentAuthorization across sequential requests on one shared client
+  const perCallLog = [];
+  const shared = client(async (url, init) => {
+    perCallLog.push({ url, auth: init.headers['authorization'] });
+    const hash = perCallLog.length === 1 ? txHash1 : txHash2;
+    return Response.json({ ok: true, url }, { headers: { 'payment-receipt': mppReceipt(hash) } });
+  });
+  const r1 = await shared.equityDD('NVDA', { paymentAuthorization: tok1 });
+  const r2 = await shared.webExtract('https://example.com/page', { paymentAuthorization: 'Payment ' + tok2 });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.payment.txHash, txHash1);
+  assert.equal(r2.ok, true);
+  assert.equal(r2.payment.txHash, txHash2);
+  assert.equal(perCallLog[0].auth, 'Payment ' + tok1);
+  assert.match(perCallLog[0].url, /\/v1\/x402\/equity-dd/);
+  assert.equal(perCallLog[1].auth, 'Payment ' + tok2);
+  assert.match(perCallLog[1].url, /\/v1\/x402\/web-extract/);
+
+  // 3) Fail-closed validation: CR/LF/control chars, bad schemes, conflicting auth headers, HTTP gateway, quote option, echoed token, missing receipt
+  let badCalls = 0;
+  const spyFetch = async () => { badCalls++; return Response.json({ ok: true }); };
+  for (const badToken of ['tok\r\nX-Injected: 1', 'tok\n', 'tok\x00', 'Bearer secret', 'Payment ', 'tok with space', 12345]) {
+    assert.throws(() => new UltrathinkClient({ baseUrl: origin, paymentAuthorization: badToken }), TypeError);
+    await assert.rejects(client(spyFetch).equityDD('AMD', { paymentAuthorization: badToken }), TypeError);
+  }
+  await assert.rejects(client(spyFetch, { apiKey: secret, paymentAuthorization: tok1 }).equityDD('AMD'), /either/);
+  await assert.rejects(client(spyFetch, { paymentSignature: signed(), paymentAuthorization: tok1 }).equityDD('AMD'), /either/);
+  await assert.rejects(client(spyFetch, { apiKey: secret }).equityDD('AMD', { paymentAuthorization: tok1 }), /either/);
+  await assert.rejects(client(spyFetch, { paymentSignature: signed() }).equityDD('AMD', { paymentAuthorization: tok1 }), /either/);
+  await assert.rejects(client(spyFetch, { baseUrl: 'http://gateway.invalid', paymentAuthorization: tok1 }).equityDD('AMD'), /HTTPS/);
+  await assert.rejects(client(spyFetch).quote('equity-dd', 'NVDA', { paymentAuthorization: tok1 }), TypeError);
+  assert.equal(badCalls, 0);
+
+  // Missing Payment-Receipt on 200 fails closed (ok: false, status: 'unknown')
+  const noReceiptRes = await client(async () => Response.json({ company: 'AMD' })).equityDD('AMD', { paymentAuthorization: tok1 });
+  assert.equal(noReceiptRes.ok, false);
+  assert.equal(noReceiptRes.payment.status, 'unknown');
+
+  // Gateway echoing paymentAuthorization token triggers guardedText -> SETTLEMENT_UNKNOWN without leaking token
+  const echoClient = client(async () => Response.json({ leaked: tok1 }, { headers: { 'payment-receipt': mppReceipt(txHash1) } }));
+  await assert.rejects(
+    echoClient.equityDD('AMD', { paymentAuthorization: tok1 }),
+    err => err.code === 'SETTLEMENT_UNKNOWN' && !err.message.includes(tok1),
+  );
+});
+
+test('Apex v2 Security Regressions: fail-closed MPP receipt, no cross-protocol spoof, LLM tool strip, dual MPP conflict, strict quoted-pair', async () => {
+  const { createOpenAITools, createAnthropicTools } = await import('../index.mjs');
+  const b64u = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const txHash = '0x' + '9'.repeat(64);
+  const validMppReceipt = b64u({ method: 'tempo', reference: txHash, status: 'success', timestamp: '2026-12-25T02:00:00.000Z' });
+  const tok1 = b64u({ challenge: { id: 'challengeOne1234567890', method: 'tempo', intent: 'charge' }, payload: { type: 'transaction', signature: '0x76aa' } });
+  const tok2 = b64u({ challenge: { id: 'challengeTwo1234567890', method: 'tempo', intent: 'charge' }, payload: { type: 'transaction', signature: '0x76bb' } });
+
+  // 1) Duplicate-key / malformed MPP credential MUST fail closed (never silently skip credential validation)
+  const dupCred = Buffer.from('{"challenge":{"method":"other","method":"tempo"},"payload":{"type":"hash","hash":"0x00"}}').toString('base64url');
+  const nonStrReqCred = b64u({ challenge: { id: 'challengeOne1234567890', method: 'tempo', intent: 'charge', request: { amount: '1' } } });
+  const missingHashCred = b64u({ challenge: { id: 'challengeOne1234567890', method: 'tempo', intent: 'charge' }, payload: { type: 'hash' } });
+  for (const badCred of ['Payment ' + dupCred, 'Payment !!!not-b64!!!', 'Payment ' + nonStrReqCred, 'Payment ' + missingHashCred]) {
+    const res = paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': validMppReceipt } }), { company: 'AMD' }, badCred, 'mpp');
+    assert.equal(res.status, 'unknown', 'Expected fail-closed unknown for ' + badCred);
+  }
+
+  // 2) Cross-protocol receipt spoofing blocked: x402 Payment-Signature (even v1 or 'Payment '-prefixed) NEVER accepts Payment-Receipt
+  const x402V1Sig = encode({ x402Version: 1, accepted: base, payload: {} });
+  for (const spoofedSig of [x402V1Sig, 'Payment ' + tok1, signed()]) {
+    const res = await client(
+      async () => Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': validMppReceipt } }),
+      { paymentSignature: spoofedSig },
+    ).equityDD('AMD');
+    assert.equal(res.ok, false);
+    assert.equal(res.payment.status, 'unknown');
+  }
+  assert.equal(
+    paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': validMppReceipt } }), { company: 'AMD' }, x402V1Sig).status,
+    'unknown',
+  );
+
+  // 3) LLM tool executor MUST strip paymentAuthorization alongside forcePaid
+  const toolCalls = [];
+  const toolClient = client(async (url, init) => {
+    toolCalls.push({ url, auth: init.headers['authorization'] });
+    return Response.json({ company: 'NVIDIA' });
+  });
+  const oai = createOpenAITools(toolClient);
+  const ant = createAnthropicTools(toolClient);
+  const rEq = await oai.execute('equity_due_diligence', { ticker: 'NVDA', forcePaid: true, paymentAuthorization: tok1 });
+  const rIn = await ant.execute('insider_trades', { ticker: 'NVDA', forcePaid: true, paymentAuthorization: tok1 });
+  assert.equal(rEq.ok, true);
+  assert.equal(rIn.ok, true);
+  assert.match(toolCalls[0].url, /\/v1\/demo\/equity-dd/);
+  assert.equal(toolCalls[0].auth, undefined);
+  assert.equal(toolCalls[1].auth, undefined);
+
+  // 4) Combining constructor paymentAuthorization + per-call paymentAuthorization throws before dispatch
+  let conflictCalls = 0;
+  await assert.rejects(
+    client(async () => { conflictCalls++; return Response.json({}); }, { paymentAuthorization: tok1 })
+      .equityDD('AMD', { paymentAuthorization: tok2 }),
+    /either/,
+  );
+  assert.equal(conflictCalls, 0);
+
+  // 5) Invalid quoted-pair escape (\a) in WWW-Authenticate is rejected
+  const reqB64 = b64u({ amount: '20000', currency: '0x20c000000000000000000000b9537d11c60e8b50', recipient: '0x' + 'b'.repeat(40), methodDetails: { chainId: 4217 } });
+  const badEsc = `Payment id="challengeOne1234567890", realm="api.eurocompliancestudio.com", method="tempo", intent="charge", description="bad\\aescape", request="${reqB64}"`;
+  assert.equal(parseMppChallenge(badEsc, 'https://api.eurocompliancestudio.com/v1/x402/equity-dd', '20000'), null);
 });

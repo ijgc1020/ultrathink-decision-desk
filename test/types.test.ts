@@ -11,10 +11,13 @@ import {
   type EquityFundamentals,
   type McpServerCard,
   type MppOffer,
+  type MppPaymentReceipt,
+  type PaymentResult,
   type PriceQuote,
   type ResultReceipt,
   type SecFilters,
   type UltrathinkResponse,
+  type X402PaymentReceipt,
 } from 'ultrathink-decision-desk';
 
 type AssertExact<T, U> = [T] extends [U] ? ([U] extends [T] ? true : never) : never;
@@ -74,13 +77,49 @@ const sampleFundamentals: EquityFundamentals = {
   xbrl_data_stale: false,
 };
 
-const client = new UltrathinkClient({ baseUrl: DEFAULT_BASE_URL, maxRetries: 1, toolset: 'desk' });
+const client = new UltrathinkClient({
+  baseUrl: DEFAULT_BASE_URL,
+  maxRetries: 1,
+  toolset: 'desk',
+  paymentAuthorization: 'eyJ0ZXN0IjoxfQ',
+});
 const _toolset: AssertExact<typeof client.toolset, string> = true;
+const _payAuth: AssertExact<typeof client.paymentAuthorization, string> = true;
 const filters: SecFilters = { limit: 5, formType: '4', transactionType: 'buy' };
 const _tickers: Set<string> = DEMO_ALLOWLISTS.tickers;
-const _dd: Promise<UltrathinkResponse> = client.equityDD('NVDA', { ...filters, forcePaid: false });
+const _dd: Promise<UltrathinkResponse> = client.equityDD('NVDA', { ...filters, forcePaid: false, paymentAuthorization: 'tok' });
+const _ins: Promise<UltrathinkResponse> = client.insiderTrades('NVDA', { ...filters, paymentAuthorization: 'tok' });
+const _pred: Promise<UltrathinkResponse> = client.predictionEdge('bitcoin', { paymentAuthorization: 'tok' });
+const _tok: Promise<UltrathinkResponse> = client.tokenVerdict('So11111111111111111111111111111111111111112', 'solana', { paymentAuthorization: 'tok' });
+const _comp: Promise<UltrathinkResponse> = client.companyComplianceDD('Mistral', { country: 'FR', paymentAuthorization: 'tok' });
+const _web: Promise<UltrathinkResponse> = client.webExtract('https://example.com', { maxChars: 4000, paymentAuthorization: 'tok' });
 const _quote: Promise<PriceQuote> = client.quote('equity-dd', 'NVDA', filters);
 const _mppCheck: MppOffer | undefined = undefined;
+const _mppDesc: AssertExact<MppOffer['description'], string | undefined> = true;
+const _mppReceipt: MppPaymentReceipt = {
+  status: 'gateway_reported',
+  protocol: 'mpp',
+  method: 'tempo',
+  settled: true,
+  network: 'eip155:4217',
+  reference: '0x' + 'a'.repeat(64),
+  txHash: '0x' + 'a'.repeat(64),
+  transaction: '0x' + 'a'.repeat(64),
+  amountUsdc: '0.02',
+  timestamp: '2026-12-25T00:00:00.000Z',
+};
+const _x402Receipt: X402PaymentReceipt = {
+  status: 'gateway_reported',
+  protocol: 'x402',
+  settled: true,
+  network: 'eip155:8453',
+  transaction: '0x' + 'b'.repeat(64),
+  txHash: '0x' + 'b'.repeat(64),
+  reference: '0x' + 'b'.repeat(64),
+  amountUsdc: '0.02',
+};
+const _pr1: PaymentResult = _mppReceipt;
+const _pr2: PaymentResult = _x402Receipt;
 const _actors: Promise<ActorDirectory> = client.listActors('sec');
 const _card: Promise<McpServerCard> = client.serverCard();
 const _tools = client.listTools();
@@ -95,6 +134,7 @@ const _bridge = () => startMcpStdioBridge({ client, toolset: 'sec,markets' });
 void [
   _f01, _f02, _f03, _f04, _f05, _f06, _f07, _f08, _f09, _f10, _f11, _f12,
   _f13, _f14, _f15, _f16, _f17, _f18, _f19, _f20, _f21, _f22, _f23, _f24,
-  sampleFundamentals, _toolset, _tickers, _dd, _quote, _mppCheck, _actors, _card, _tools,
+  sampleFundamentals, _toolset, _payAuth, _tickers, _dd, _ins, _pred, _tok, _comp, _web,
+  _quote, _mppCheck, _mppDesc, _pr1, _pr2, _actors, _card, _tools,
   _resources, _resource, _receipt, _csv, _openai, _anthropic, _bridge,
 ];

@@ -24,21 +24,46 @@ function randStr(rng, alphabet, maxLen) {
 test('Fuzz: readQuote & paymentResult reject 400 seeded malformed payment headers/bodies safely', () => {
   const rng = mulberry32(0x172001);
   const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=-_{}[]":, !@#';
-  const endpoint = { method: 'GET', path: '/v1/x402/equity-dd', params: { ticker: 'NVDA' } };
+  const endpoint = 'https://api.eurocompliancestudio.com/v1/x402/equity-dd';
   for (let i = 0; i < 400; i++) {
     const hdrVal = randStr(rng, alpha, 140);
-    const headers = new Headers({ 'payment-required': hdrVal, 'payment-response': hdrVal, 'www-authenticate': 'Payment ' + hdrVal });
-    assert.equal(parseMppChallenge('Payment ' + hdrVal, 'https://api.eurocompliancestudio.com/v1/x402/equity-dd', '20000'), null);
-    try {
-      const q = readQuote({ x402Version: i % 3, accepts: i % 2 ? [] : [hdrVal] }, headers, endpoint);
-      assert.equal(typeof q, 'object');
-    } catch (err) {
-      assert.ok(err instanceof Error);
-    }
-    const resp = new Response('{}', { status: i % 2 ? 402 : 200, headers });
+    const headers = new Headers({
+      'payment-required': hdrVal,
+      'payment-response': hdrVal,
+      'payment-receipt': hdrVal,
+      'www-authenticate': 'Payment ' + hdrVal,
+    });
+    assert.equal(parseMppChallenge('Payment ' + hdrVal, endpoint, '20000'), null);
+    const q = readQuote({ x402Version: i % 3, accepts: i % 2 ? [] : [hdrVal] }, headers, endpoint);
+    assert.equal(q, null);
+    const status = i % 2 ? 402 : 200;
+    const resp = new Response('{}', { status, headers });
     const pr = paymentResult(resp, { error: hdrVal }, hdrVal);
-    assert.ok(['quote', 'gateway_reported', 'rejected', 'not_settled', 'unknown'].includes(pr.status));
+    assert.notEqual(pr.status, 'gateway_reported');
+    assert.equal(pr.status, status === 402 ? 'rejected' : 'unknown');
   }
+  // Positive control: a valid x402 quote produces a non-null quote object, and invalid headers throw TypeError strictly
+  const validOffer = {
+    network: 'eip155:8453',
+    scheme: 'exact',
+    asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+    amount: '20000',
+    payTo: '0x' + 'b'.repeat(40),
+  };
+  const validBody = {
+    x402Version: 2,
+    error: 'Payment Required',
+    resource: { url: endpoint },
+    accepts: [validOffer],
+  };
+  const validHeaders = new Headers({
+    'payment-required': Buffer.from(JSON.stringify(validBody)).toString('base64'),
+  });
+  const q = readQuote(validBody, validHeaders, endpoint);
+  assert.ok(q !== null && typeof q === 'object');
+  assert.equal(q.status, 'quote');
+  assert.equal(q.offers.length, 1);
+  assert.throws(() => readQuote(validBody, null, endpoint), TypeError);
 });
 
 test('Fuzz: parseResultJson & verifyResult reject 300 seeded corrupted/tampered JSON records', async () => {
@@ -46,18 +71,38 @@ test('Fuzz: parseResultJson & verifyResult reject 300 seeded corrupted/tampered 
   const alpha = '{}[]":,.-0123456789abcdefABCDEFxyz\\/\n\r\t ';
   for (let i = 0; i < 300; i++) {
     const raw = randStr(rng, alpha, 160);
+    let parsed;
+    let threw = false;
     try {
-      const parsed = parseResultJson(raw);
-      assert.ok(parsed && typeof parsed === 'object');
+      parsed = parseResultJson(raw);
     } catch (err) {
-      assert.ok(err instanceof Error);
+      threw = true;
+      assert.ok(
+        err instanceof SyntaxError || err?.code === 'RESULT_INVALID',
+        `Unexpected error from parseResultJson: ${err?.name} ${err?.code} ${err?.message}`,
+      );
     }
-    await assert.rejects(() => verifyResult({ receipt_sha256: randStr(rng, '0123456789abcdef', 64), data: raw }));
+    if (!threw) {
+      assert.deepEqual(parsed, JSON.parse(raw));
+    }
+    await assert.rejects(
+      () => verifyResult({ receipt_sha256: randStr(rng, '0123456789abcdef', 64), data: raw }),
+      { code: 'RESULT_INVALID' },
+    );
   }
 });
 
 test('v1.7.2 Security & Schema Parity: expanded SSRF denylist & TOOL_SPECS enums', async () => {
-  const client = new UltrathinkClient({ fetch: async () => { throw new Error('Should not fetch blocked URL'); } });
+  let fetchCalls = 0;
+  const client = new UltrathinkClient({
+    apiKey: '',
+    paymentSignature: '',
+    paymentAuthorization: '',
+    fetch: async (url) => {
+      fetchCalls++;
+      return Response.json({ url, markdown: '# ok' });
+    },
+  });
   for (const blocked of [
     'https://metadata.google.internal/computeMetadata/v1/',
     'https://metadata.goog/',
@@ -78,8 +123,15 @@ test('v1.7.2 Security & Schema Parity: expanded SSRF denylist & TOOL_SPECS enums
     'https://198.51.100.5/',
     'https://203.0.113.9/',
   ]) {
-    await assert.rejects(() => client.webExtract(blocked), /public|private|local|forbidden|host|url/i, blocked);
+    await assert.rejects(() => client.webExtract(blocked), TypeError, blocked);
   }
+  assert.equal(fetchCalls, 0, 'Blocked SSRF URLs must never reach fetch');
+
+  // Positive control: a public URL must pass safeSite and reach fetch once
+  const pubRes = await client.webExtract('https://public.example.org/report');
+  assert.equal(pubRes.ok, true);
+  assert.equal(fetchCalls, 1, 'Public URL positive control must reach fetch once');
+
   const { tools } = createOpenAITools(client);
   const tok = tools.find((t) => t.function.name === 'token_safety_verdict');
   const comp = tools.find((t) => t.function.name === 'company_compliance_dd');
