@@ -343,10 +343,10 @@ export function paymentResult(response, body, signature, protocol = null) {
   if (protocol !== 'x402' && mppHeader !== null && primary === null && legacy === null && !looksLikeX402) {
     return decodeMppReceipt(response, signature);
   }
-  const receipt = decodeStrictJson(primary || legacy);
+  const receipt = decodeStrictJson(primary ?? legacy);
   const accepted = offer(request?.accepted);
   const tx = receipt?.transaction;
-  if (mppHeader !== null || (primary && legacy && primary !== legacy) || !isX402Request || !accepted ||
+  if (mppHeader !== null || (primary !== null && legacy !== null && primary !== legacy) || !isX402Request || !accepted ||
       receipt?.success !== true || receipt.network !== accepted.network ||
       atomic(receipt.amount_usdc) !== accepted.amountAtomic || typeof tx !== 'string' ||
       !(accepted.network === BASE ? /^0x[0-9a-f]{64}$/i : /^[1-9A-HJ-NP-Za-km-z]{64,88}$/).test(tx)) {

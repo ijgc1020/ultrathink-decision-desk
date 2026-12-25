@@ -316,6 +316,17 @@ test('P1-11: paymentResult decodes MPP Payment-Receipt and preserves x402 backwa
   assert.equal(x402Pr.settled, true);
   assert.equal(x402Pr.txHash, receipt().transaction);
   assert.equal(x402Pr.reference, receipt().transaction);
+
+  // 6) Empty or whitespace payment-response alongside x-payment-response MUST fail closed as conflicting
+  for (const emptyPrimary of ['', '   ']) {
+    const conflict = paymentResult(
+      Response.json({ company: 'NVIDIA' }, { headers: { 'payment-response': emptyPrimary, 'x-payment-response': encode(receipt()) } }),
+      { company: 'NVIDIA' },
+      signed(),
+      'x402',
+    );
+    assert.equal(conflict.status, 'unknown', `Empty primary payment-response (${JSON.stringify(emptyPrimary)}) must not fall through to x-payment-response`);
+  }
 });
 
 test('P1-11: UltrathinkClient supports constructor and per-call paymentAuthorization with fail-closed validation', async () => {

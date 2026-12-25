@@ -90,7 +90,9 @@ function parseIPv6(raw) {
 
 function isForbiddenHost(hostname) {
   if (typeof hostname !== 'string' || !hostname) return true;
-  const h = hostname.toLowerCase().replace(/\.+$/, '');
+  const raw = hostname.toLowerCase();
+  if (raw.includes('..')) return true;
+  const h = raw.replace(/\.$/, '');
   if (!h) return true;
   if (h.startsWith('[') && h.endsWith(']')) {
     const g = parseIPv6(h.slice(1, -1));
@@ -135,6 +137,8 @@ function isForbiddenHost(hostname) {
     const [a, b, c, d] = h.split('.').map(Number);
     return isForbiddenIPv4(a, b, c, d);
   }
+  const lastLabel = h.slice(h.lastIndexOf('.') + 1);
+  if (/^(?:\d+|0x[0-9a-f]+)$/i.test(lastLabel)) return true;
   return false;
 }
 

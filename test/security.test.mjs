@@ -699,3 +699,17 @@ test('v1.7.5: retry hardening (full jitter, delta-seconds & HTTP-date Retry-Afte
     Math.random = origRandom;
   }
 });
+
+test('Omega v3 SSRF parity: rejects double-trailing-dot non-canonical IPv4 hosts in webExtract and compliance targets', async () => {
+  let called = 0;
+  const client = new UltrathinkClient({
+    baseUrl: origin,
+    apiKey: '',
+    paymentSignature: '',
+    fetch: async () => { called++; return Response.json({ ok: true }); },
+  });
+  for (const bad of ['http://0177.0.0.1..', 'http://0x7f.0.0.1..', 'http://127.1..', 'http://0177.1..', 'https://example..com/']) {
+    await assert.rejects(() => client.webExtract(bad), /public|host|URL/i, `Must reject ${bad}`);
+  }
+  assert.equal(called, 0);
+});
