@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { UltrathinkClient } from '../index.mjs';
-import { parseMppChallenge, paymentResult } from '../src/payment.mjs';
+import { parseMppChallenge, paymentResult, readQuote } from '../src/payment.mjs';
 
 const origin = 'https://gateway.invalid';
 const base = { network: 'eip155:8453', scheme: 'exact', asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', amount: '20000', payTo: '0x' + 'b'.repeat(40) };
@@ -463,4 +463,126 @@ test('Apex v2 Security Regressions: fail-closed MPP receipt, no cross-protocol s
   const reqB64 = b64u({ amount: '20000', currency: '0x20c000000000000000000000b9537d11c60e8b50', recipient: '0x' + 'b'.repeat(40), methodDetails: { chainId: 4217 } });
   const badEsc = `Payment id="challengeOne1234567890", realm="api.eurocompliancestudio.com", method="tempo", intent="charge", description="bad\\aescape", request="${reqB64}"`;
   assert.equal(parseMppChallenge(badEsc, 'https://api.eurocompliancestudio.com/v1/x402/equity-dd', '20000'), null);
+
+  // 6) x402 duplicate-key quote & receipt headers MUST fail closed (decodeStrictJson)
+  const dupX402Receipt = Buffer.from(
+    `{"success":false,"success":true,"network":"${base.network}","amount_usdc":"999999","amount_usdc":"0.02","transaction":"${txHash}"}`,
+  ).toString('base64');
+  assert.equal(paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-response': dupX402Receipt } }), { company: 'AMD' }, signed()).status, 'unknown');
+  const dupX402QuoteBody = challenge('/v1/x402/equity-dd', [base]);
+  const dupX402QuoteHdr = Buffer.from(
+    `{"x402Version":1,"x402Version":2,"resource":{"url":"${origin}/v1/x402/equity-dd"},"accepts":[${JSON.stringify(base)}]}`,
+  ).toString('base64');
+  assert.equal(readQuote(dupX402QuoteBody, new Headers({ 'payment-required': dupX402QuoteHdr }), `${origin}/v1/x402/equity-dd`), null);
+
+  // 7) MPP receipt rejects empty {}, challengeId mismatch, invalid recipient, bogus payload.type, and impossible calendar dates (Feb 31)
+  const badRecipReq = b64u({ amount: '20000', currency: '0x20c000000000000000000000b9537d11c60e8b50', recipient: 'NOT_AN_ADDRESS', methodDetails: { chainId: 4217 } });
+  const cidReceipt = b64u({ method: 'tempo', reference: txHash, status: 'success', challengeId: 'expectedChallengeId123456' });
+  const feb31Receipt = b64u({ method: 'tempo', reference: txHash, status: 'success', timestamp: '2026-02-31T00:00:00Z' });
+  for (const [hdr, cred] of [
+    [validMppReceipt, 'Payment ' + b64u({})],
+    [cidReceipt, 'Payment ' + b64u({ challenge: { id: 'wrongChallengeId99999999', method: 'tempo', intent: 'charge' } })],
+    [validMppReceipt, 'Payment ' + b64u({ challenge: { id: 'challengeOne1234567890', method: 'tempo', intent: 'charge', request: badRecipReq } })],
+    [validMppReceipt, 'Payment ' + b64u({ challenge: { id: 'challengeOne1234567890', method: 'tempo', intent: 'charge' }, payload: { type: 'bogus' } })],
+    [feb31Receipt, 'Payment ' + tok1],
+  ]) {
+    assert.equal(paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': hdr } }), { company: 'AMD' }, cred, 'mpp').status, 'unknown');
+  }
+  const feb31Challenge = `Payment id="challengeOne1234567890", realm="api.eurocompliancestudio.com", method="tempo", intent="charge", expires="2026-02-31T00:00:00Z", request="${reqB64}"`;
+  assert.equal(parseMppChallenge(feb31Challenge, 'https://api.eurocompliancestudio.com/v1/x402/equity-dd', '20000'), null);
+
+  // 8) safeSite rejects backslash parser-differential SSRF and cross-scheme ports (:80 on https, :443 on http)
+  const cNoNet = client(async () => { throw new Error('must not fetch'); });
+  for (const badSite of ['https://public.example\\@127.0.0.1/', 'https://public.example:80/foo', 'http://public.example:443/foo']) {
+    await assert.rejects(cNoNet.webExtract(badSite), TypeError);
+  }
+});
+
+test('Red-Team P2: decodeStrictJson rejects mixed base64/base64url and non-canonical trailing pad bits; decodeMppReceipt rejects conflicting challengeId/id', () => {
+  const b64u = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const txHash = '0x' + 'c'.repeat(64);
+  const cid = 'challengeOne1234567890';
+  const validCred = 'Payment ' + b64u({ challenge: { id: cid, method: 'tempo', intent: 'charge' }, payload: { type: 'transaction', signature: '0x76aa' } });
+
+  // 1) Mixed base64 (+/) and base64url (-_) alphabet in the same encoded string MUST be rejected
+  const mixedPayload = { method: 'tempo', reference: txHash, status: 'success', note: '>>>???\u00ff\u00fe' };
+  const stdB64 = Buffer.from(JSON.stringify(mixedPayload), 'utf8').toString('base64');
+  assert.ok(stdB64.includes('+') && stdB64.includes('/'), 'fixture must contain both + and /');
+  const mixedB64 = stdB64.replace('+', '-'); // keeps '/' (standard) while introducing '-' (base64url)
+  assert.ok(mixedB64.includes('/') && mixedB64.includes('-'));
+  assert.equal(
+    paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': mixedB64 } }), { company: 'AMD' }, validCred, 'mpp').status,
+    'unknown',
+    'mixed base64/base64url receipt must fail closed',
+  );
+  // Canonical std base64 and canonical base64url of the same payload both succeed
+  const canonUrl = Buffer.from(JSON.stringify(mixedPayload), 'utf8').toString('base64url');
+  assert.equal(
+    paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': stdB64 } }), { company: 'AMD' }, validCred, 'mpp').status,
+    'gateway_reported',
+  );
+  assert.equal(
+    paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': canonUrl } }), { company: 'AMD' }, validCred, 'mpp').status,
+    'gateway_reported',
+  );
+
+  // 2) Non-canonical trailing pad bits (e.g. ...fR== vs ...fQ==) MUST be rejected
+  // Find a valid receipt whose JSON byte length % 3 === 1 so standard base64 ends with 'fQ==' (closing '}' = 0x7d)
+  const padPayload = { method: 'tempo', reference: txHash, status: 'success', k: 'x' };
+  while (Buffer.byteLength(JSON.stringify(padPayload), 'utf8') % 3 !== 1) padPayload.k += 'x';
+  const canonPadded = Buffer.from(JSON.stringify(padPayload), 'utf8').toString('base64');
+  assert.ok(canonPadded.endsWith('fQ=='), 'expected canonical ending fQ==, got ' + canonPadded.slice(-6));
+  const mutatedPadded = canonPadded.slice(0, -4) + 'fR==';
+  const mutatedUnpadded = mutatedPadded.slice(0, -2);
+  // Sanity check that raw atob() would silently decode mutatedPadded to identical JSON!
+  assert.equal(atob(mutatedPadded), atob(canonPadded));
+  assert.equal(
+    paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': canonPadded } }), { company: 'AMD' }, validCred, 'mpp').status,
+    'gateway_reported',
+  );
+  assert.equal(
+    paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': mutatedPadded } }), { company: 'AMD' }, validCred, 'mpp').status,
+    'unknown',
+    'non-canonical trailing pad bits (padded fR==) must fail closed',
+  );
+  assert.equal(
+    paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': mutatedUnpadded } }), { company: 'AMD' }, validCred, 'mpp').status,
+    'unknown',
+    'non-canonical trailing pad bits (unpadded fR) must fail closed',
+  );
+
+  // Also verify non-canonical base64url is rejected in parseMppChallenge request parameter
+  const reqObj = { amount: '20000', currency: '0x20c000000000000000000000b9537d11c60e8b50', recipient: base.payTo, methodDetails: { chainId: 4217 }, p: '' };
+  while (Buffer.byteLength(JSON.stringify(reqObj), 'utf8') % 3 !== 1) reqObj.p += 'a';
+  const canonReq = Buffer.from(JSON.stringify(reqObj), 'utf8').toString('base64url');
+  assert.ok(canonReq.endsWith('fQ'), 'expected canonical base64url ending fQ, got ' + canonReq.slice(-4));
+  const mutatedReq = canonReq.slice(0, -2) + 'fR';
+  const endpoint = `${origin}/v1/x402/equity-dd`;
+  assert.ok(parseMppChallenge(`Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${canonReq}"`, endpoint, '20000'));
+  assert.equal(parseMppChallenge(`Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${mutatedReq}"`, endpoint, '20000'), null);
+
+  // 3) Conflicting receipt.challengeId and receipt.id MUST fail closed (with and without credential)
+  const conflictingReceipt = b64u({ method: 'tempo', reference: txHash, status: 'success', challengeId: cid, id: 'otherChallenge99999999' });
+  const agreeingReceipt = b64u({ method: 'tempo', reference: txHash, status: 'success', challengeId: cid, id: cid });
+  const badTypeIdReceipt = b64u({ method: 'tempo', reference: txHash, status: 'success', challengeId: cid, id: 12345 });
+  assert.equal(
+    paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': conflictingReceipt } }), { company: 'AMD' }, validCred, 'mpp').status,
+    'unknown',
+    'conflicting challengeId and id must fail closed with credential',
+  );
+  assert.equal(
+    paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': conflictingReceipt } }), { company: 'AMD' }).status,
+    'unknown',
+    'conflicting challengeId and id must fail closed without credential',
+  );
+  assert.equal(
+    paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': badTypeIdReceipt } }), { company: 'AMD' }, validCred, 'mpp').status,
+    'unknown',
+    'non-string id alongside challengeId must fail closed',
+  );
+  assert.equal(
+    paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': agreeingReceipt } }), { company: 'AMD' }, validCred, 'mpp').status,
+    'gateway_reported',
+    'agreeing challengeId and id matching credential must succeed',
+  );
 });

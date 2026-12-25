@@ -356,13 +356,17 @@ function describeRequest(path, params) {
 }
 
 function safeSite(value) {
-  let url;
-  try { url = new URL(requiredText(value, 'website URL')); } catch {}
-  if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
-      (url.port && url.port !== '80' && url.port !== '443') || isForbiddenHost(url.hostname)) {
+  const raw = requiredText(value, 'website URL');
+  if (raw.includes('\\')) {
     throw new TypeError('Provide a public HTTP or HTTPS website URL without user information or private hosts.');
   }
-  return value.trim();
+  let url;
+  try { url = new URL(raw); } catch {}
+  if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+      url.port || isForbiddenHost(url.hostname)) {
+    throw new TypeError('Provide a public HTTP or HTTPS website URL without user information or private hosts.');
+  }
+  return url.pathname === '/' && !url.search && !url.hash && !raw.endsWith('/') ? url.origin : url.href;
 }
 
 function guardedText(text, headers) {

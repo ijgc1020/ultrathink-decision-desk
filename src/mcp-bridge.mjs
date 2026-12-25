@@ -11,10 +11,6 @@ const OVERSIZED_FRAME_ERROR = {
   error: { code: -32600, message: 'Invalid Request: frame exceeds 1 MiB limit' },
 };
 
-function exceedsMaxLineBytes(line) {
-  return line.length > MAX_LINE_BYTES || Buffer.byteLength(line, 'utf8') > MAX_LINE_BYTES;
-}
-
 function detach(emitter, event, listener) {
   if (!emitter) return;
   if (typeof emitter.off === 'function') emitter.off(event, listener);
@@ -39,6 +35,7 @@ export function startMcpStdioBridge(options = {}) {
   const pendingWrites = [];
   let lineChunks = [];
   let lineBytes = 0;
+  let pendingCrAtCap = false;
   let droppingOversized = false;
   let inputEnded = false;
   let closed = false;
@@ -48,8 +45,15 @@ export function startMcpStdioBridge(options = {}) {
   let outputClosed = false;
   let pendingOverflowLogged = false;
   let drainListenerAttached = false;
+  let outputErrorListenersAttached = false;
   let resolveDrained;
   const drained = new Promise((resolve) => { resolveDrained = resolve; });
+
+  function safeErrWrite(msg) {
+    try {
+      errOut?.write?.(msg);
+    } catch { /* ignore stderr EPIPE / closed stream */ }
+  }
 
   function maybeFinish() {
     if ((inputEnded || outputClosed) && queue.length === 0 && inFlight.size === 0 && !outputBackpressured && pendingWrites.length === 0) {
@@ -73,12 +77,18 @@ export function startMcpStdioBridge(options = {}) {
     if (!drainListenerAttached) return;
     drainListenerAttached = false;
     detach(output, 'drain', onOutputDrain);
+  }
+
+  function detachOutputErrorListeners() {
+    if (!outputErrorListenersAttached) return;
+    outputErrorListenersAttached = false;
     detach(output, 'close', onOutputCloseOrError);
     detach(output, 'error', onOutputCloseOrError);
   }
 
   function onOutputCloseOrError() {
     detachDrainListeners();
+    detachOutputErrorListeners();
     outputClosed = true;
     outputBackpressured = false;
     queue.length = 0;
@@ -89,6 +99,7 @@ export function startMcpStdioBridge(options = {}) {
     inputEnded = true;
     lineChunks = [];
     lineBytes = 0;
+    pendingCrAtCap = false;
     droppingOversized = false;
     input.pause?.();
     emitCloseOnce();
@@ -99,8 +110,12 @@ export function startMcpStdioBridge(options = {}) {
     if (drainListenerAttached || outputClosed || typeof output.once !== 'function') return;
     drainListenerAttached = true;
     output.once('drain', onOutputDrain);
-    output.once('close', onOutputCloseOrError);
-    output.once('error', onOutputCloseOrError);
+  }
+
+  if (typeof output?.on === 'function') {
+    outputErrorListenersAttached = true;
+    output.on('close', onOutputCloseOrError);
+    output.on('error', onOutputCloseOrError);
   }
 
   function safeWrite(data) {
@@ -146,9 +161,7 @@ export function startMcpStdioBridge(options = {}) {
       if (pendingWrites.length >= MAX_PENDING_WRITES) {
         if (!pendingOverflowLogged) {
           pendingOverflowLogged = true;
-          try {
-            errOut.write('[ultrathink-decision-desk] output backpressure cap reached; dropping frames until drain\n');
-          } catch { /* ignore stderr failure */ }
+          safeErrWrite('[ultrathink-decision-desk] output backpressure cap reached; dropping frames until drain\n');
         }
         return null;
       }
@@ -170,11 +183,6 @@ export function startMcpStdioBridge(options = {}) {
   }
 
   async function handleLine(line) {
-    if (exceedsMaxLineBytes(line)) {
-      const wait = writeFrame(OVERSIZED_FRAME_ERROR);
-      if (wait) await wait;
-      return;
-    }
     const trimmed = line.trim();
     if (!trimmed) return;
     let msg;
@@ -230,7 +238,7 @@ export function startMcpStdioBridge(options = {}) {
         if (wait) await wait;
       }
     } catch (err) {
-      errOut.write(`[ultrathink-decision-desk] upstream error: ${err?.message || String(err)}\n`);
+      safeErrWrite(`[ultrathink-decision-desk] upstream error: ${err?.message || String(err)}\n`);
       if (!isNotification) {
         const wait = writeFrame({
           jsonrpc: '2.0',
@@ -248,7 +256,7 @@ export function startMcpStdioBridge(options = {}) {
       let task;
       task = handleLine(line)
         .catch((err) => {
-          errOut.write(`[ultrathink-decision-desk] bridge error: ${err?.message || String(err)}\n`);
+          safeErrWrite(`[ultrathink-decision-desk] bridge error: ${err?.message || String(err)}\n`);
         })
         .finally(() => {
           inFlight.delete(task);
@@ -266,10 +274,6 @@ export function startMcpStdioBridge(options = {}) {
     if (closed || outputClosed) return;
     bridge.emit('line', line);
     if (closed || outputClosed) return;
-    if (exceedsMaxLineBytes(line)) {
-      writeFrame(OVERSIZED_FRAME_ERROR);
-      return;
-    }
     if (queue.length >= MAX_QUEUE_DEPTH) {
       const trimmed = line.trim();
       if (!trimmed) return;
@@ -303,6 +307,27 @@ export function startMcpStdioBridge(options = {}) {
     const len = buf.length;
     while (offset < len) {
       if (closed || outputClosed) return;
+      if (pendingCrAtCap) {
+        pendingCrAtCap = false;
+        if (buf[offset] === 0x0a) {
+          const last = lineChunks[lineChunks.length - 1];
+          if (last && last.length > 0 && last[last.length - 1] === 0x0d) {
+            lineChunks[lineChunks.length - 1] = last.subarray(0, last.length - 1);
+            lineBytes--;
+          }
+          const line = Buffer.concat(lineChunks, lineBytes).toString('utf8');
+          lineChunks = [];
+          lineBytes = 0;
+          offset++;
+          enqueueLine(line);
+          continue;
+        }
+        lineChunks = [];
+        lineBytes = 0;
+        droppingOversized = true;
+        writeFrame(OVERSIZED_FRAME_ERROR);
+        continue;
+      }
       const nlIdx = buf.indexOf(0x0a, offset);
       if (droppingOversized) {
         if (nlIdx === -1) return;
@@ -313,6 +338,13 @@ export function startMcpStdioBridge(options = {}) {
       if (nlIdx === -1) {
         const segLen = len - offset;
         if (lineBytes + segLen > MAX_LINE_BYTES) {
+          if (lineBytes + segLen === MAX_LINE_BYTES + 1 && buf[len - 1] === 0x0d) {
+            const seg = offset === 0 ? buf : Buffer.from(buf.subarray(offset));
+            lineChunks.push(seg);
+            lineBytes += segLen;
+            pendingCrAtCap = true;
+            return;
+          }
           lineChunks = [];
           lineBytes = 0;
           droppingOversized = true;
@@ -371,18 +403,27 @@ export function startMcpStdioBridge(options = {}) {
     inputEnded = true;
     if (droppingOversized) {
       droppingOversized = false;
+      pendingCrAtCap = false;
     } else if (lineBytes > 0) {
+      pendingCrAtCap = false;
       const last = lineChunks[lineChunks.length - 1];
       if (last && last.length > 0 && last[last.length - 1] === 0x0d) {
         lineChunks[lineChunks.length - 1] = last.subarray(0, last.length - 1);
         lineBytes--;
       }
-      const line = Buffer.concat(lineChunks, lineBytes).toString('utf8');
-      lineChunks = [];
-      lineBytes = 0;
-      enqueueLine(line);
+      if (lineBytes > MAX_LINE_BYTES) {
+        lineChunks = [];
+        lineBytes = 0;
+        writeFrame(OVERSIZED_FRAME_ERROR);
+      } else {
+        const line = Buffer.concat(lineChunks, lineBytes).toString('utf8');
+        lineChunks = [];
+        lineBytes = 0;
+        enqueueLine(line);
+      }
     } else {
       lineChunks = [];
+      pendingCrAtCap = false;
     }
     emitCloseOnce();
     pump();
@@ -394,14 +435,23 @@ export function startMcpStdioBridge(options = {}) {
   input.on('close', onEnd);
 
   bridge.close = function close() {
-    if (closed) return;
+    if (closed && outputClosed) return;
+    outputClosed = true;
     inputEnded = true;
+    queue.length = 0;
     lineChunks = [];
     lineBytes = 0;
+    pendingCrAtCap = false;
     droppingOversized = false;
+    detachDrainListeners();
+    outputBackpressured = false;
+    while (pendingWrites.length > 0) {
+      const item = pendingWrites.shift();
+      item.resolve?.();
+    }
+    detachOutputErrorListeners();
     input.pause?.();
     emitCloseOnce();
-    pump();
     maybeFinish();
   };
 

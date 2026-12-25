@@ -773,4 +773,137 @@ test('Apex v2 MCP Bridge Regressions: bounded pendingWrites under backpressure, 
   const throwBridge = startMcpStdioBridge({ client: c, input: throwInput, output: throwOutput, stderr: new PassThrough() });
   throwInput.emit('data', Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) + '\n'));
   await throwBridge.drained;
+
+  // 4) Apex v2: closed stderr EPIPE + un-backpressured stdout 'error' never crash; bridge.close() drops queued calls; exact 1 MiB split-CRLF succeeds
+  const errIn = new EventEmitter();
+  errIn.pause = () => {};
+  errIn.resume = () => {};
+  const errOutStream = new EventEmitter();
+  const errWritten = [];
+  errOutStream.write = (chunk) => { errWritten.push(chunk); return true; };
+  const brokenStderr = { write() { throw new Error('EPIPE_STDERR'); } };
+  const failingClient = new UltrathinkClient({
+    baseUrl: 'https://gateway.invalid',
+    fetch: async () => { throw new Error('UPSTREAM_FAIL'); },
+  });
+  const errBridge = startMcpStdioBridge({ client: failingClient, input: errIn, output: errOutStream, stderr: brokenStderr });
+  errIn.emit('data', Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 77, method: 'tools/list' }) + '\n'));
+  errIn.emit('end');
+  await errBridge.drained;
+  assert.equal(errWritten.length, 1);
+  assert.equal(JSON.parse(errWritten[0]).id, 77);
+  assert.equal(JSON.parse(errWritten[0]).error.code, -32000);
+
+  // Un-backpressured stdout async 'error' must be handled without uncaught EventEmitter crash
+  const rawErrIn = new EventEmitter();
+  rawErrIn.pause = () => {};
+  rawErrIn.resume = () => {};
+  const rawErrOut = new EventEmitter();
+  rawErrOut.write = () => true;
+  const rawErrBridge = startMcpStdioBridge({ client: c, input: rawErrIn, output: rawErrOut, stderr: new PassThrough() });
+  rawErrOut.emit('error', new Error('EPIPE_STDOUT'));
+  await rawErrBridge.drained;
+
+  // bridge.close() drops queued (not yet dispatched) requests instead of dispatching them after close
+  let gateCalls = 0;
+  let releaseAll;
+  const hold = new Promise((r) => { releaseAll = r; });
+  const slowClient = new UltrathinkClient({
+    baseUrl: 'https://gateway.invalid',
+    fetch: async () => {
+      gateCalls++;
+      await hold;
+      return Response.json({ jsonrpc: '2.0', id: 1, result: {} });
+    },
+  });
+  const qIn = new EventEmitter();
+  qIn.pause = () => {};
+  qIn.resume = () => {};
+  const qOut = new EventEmitter();
+  qOut.write = () => true;
+  const qBridge = startMcpStdioBridge({ client: slowClient, input: qIn, output: qOut, stderr: new PassThrough() });
+  const batch12 = Array.from({ length: 12 }, (_, i) => JSON.stringify({ jsonrpc: '2.0', id: i + 1, method: 'tools/list' })).join('\n') + '\n';
+  qIn.emit('data', Buffer.from(batch12));
+  assert.equal(gateCalls, 8, 'MAX_CONCURRENCY=8 dispatched initially');
+  qBridge.close();
+  releaseAll();
+  await qBridge.drained;
+  assert.equal(gateCalls, 8, 'Queued 4 requests must NOT dispatch after bridge.close()');
+
+  // Exact 1 MiB (1,048,576 bytes) valid JSON-RPC ping with split CR / LF across chunks must succeed
+  const capIn = new EventEmitter();
+  capIn.pause = () => {};
+  capIn.resume = () => {};
+  const capOut = new EventEmitter();
+  const capWritten = [];
+  capOut.write = (chunk) => { capWritten.push(chunk); return true; };
+  const capBridge = startMcpStdioBridge({ client: c, input: capIn, output: capOut, stderr: new PassThrough() });
+  const prefix = '{"jsonrpc":"2.0","id":9,"method":"ping","params":{"pad":"';
+  const suffix = '"}}';
+  const padLen = 1024 * 1024 - Buffer.byteLength(prefix) - Buffer.byteLength(suffix);
+  const exact1M = prefix + 'a'.repeat(padLen) + suffix;
+  assert.equal(Buffer.byteLength(exact1M, 'utf8'), 1024 * 1024);
+  capIn.emit('data', Buffer.from(exact1M + '\r', 'utf8'));
+  capIn.emit('data', Buffer.from('\n', 'utf8'));
+  capIn.emit('end');
+  await capBridge.drained;
+  assert.equal(capWritten.length, 1);
+  assert.deepEqual(JSON.parse(capWritten[0]), { jsonrpc: '2.0', id: 9, result: {} });
+});
+
+test('Red-Team P1: bridge.close() with in-flight RPC and backpressured output prevents write-after-close, drain leak, and deadlock', async () => {
+  let resolveRpc;
+  const rpcStarted = new Promise((r) => { resolveRpc = r; });
+  let releaseRpc;
+  const rpcDone = new Promise((r) => { releaseRpc = r; });
+
+  const pendingClient = new UltrathinkClient({
+    baseUrl: origin,
+    apiKey: '',
+    paymentSignature: '',
+    paymentAuthorization: '',
+    fetch: async (_url, init) => {
+      const req = JSON.parse(init.body);
+      resolveRpc(req.id);
+      await rpcDone;
+      return Response.json({ jsonrpc: '2.0', id: req.id, result: { tools: [] } });
+    },
+  });
+
+  const inStream = new EventEmitter();
+  inStream.pause = () => {};
+  inStream.resume = () => {};
+
+  const outStream = new EventEmitter();
+  let bridgeClosed = false;
+  let writesAfterClose = 0;
+  outStream.write = () => {
+    if (bridgeClosed) writesAfterClose++;
+    return false;
+  };
+
+  const b = startMcpStdioBridge({
+    client: pendingClient,
+    input: inStream,
+    output: outStream,
+    stderr: new PassThrough(),
+  });
+
+  inStream.emit('data', Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 501, method: 'tools/list' }) + '\n'));
+  const startedId = await rpcStarted;
+  assert.equal(startedId, 501);
+
+  bridgeClosed = true;
+  b.close();
+
+  // Resolve the in-flight RPC after bridge.close(), then close output
+  releaseRpc();
+  await new Promise(r => setImmediate(r));
+  outStream.emit('close');
+
+  await b.drained;
+  assert.equal(writesAfterClose, 0, 'in-flight RPC must never write to output after bridge.close()');
+  assert.equal(outStream.listenerCount('drain'), 0, 'no drain listener may remain attached after bridge.close()');
+  assert.equal(outStream.listenerCount('close'), 0, 'no output close listener may remain attached after bridge.close()');
+  assert.equal(outStream.listenerCount('error'), 0, 'no output error listener may remain attached after bridge.close()');
 });

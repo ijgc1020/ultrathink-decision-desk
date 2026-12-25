@@ -8,24 +8,10 @@ const SOL_USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 const TEMPO_USDC_E = '0x20c000000000000000000000b9537d11c60e8b50';
 const warning = 'Payment outcome unknown. Check the transaction with your payment provider before retrying.';
 
+const UTF8_FATAL = new TextDecoder('utf-8', { fatal: true });
+
 export function unknownPayment() {
   return { status: 'unknown', message: warning };
-}
-
-function decode(encoded) {
-  if (typeof encoded !== 'string' || encoded.length > 32768) return null;
-  const raw = encoded.trim();
-  if (!raw) return null;
-  const norm = raw.replace(/-/g, '+').replace(/_/g, '/');
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(norm)) return null;
-  if (norm.includes('=') && norm.length % 4 !== 0) return null;
-  const rem = norm.length % 4;
-  if (rem === 1) return null;
-  const padded = rem ? norm + '='.repeat(4 - rem) : norm;
-  try {
-    const bytes = Uint8Array.from(atob(padded), c => c.charCodeAt(0));
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-  } catch { return null; }
 }
 
 function publicExtra(raw) {
@@ -62,8 +48,20 @@ function offer(row) {
   };
 }
 
-const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
+const ISO_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
 const AUTH_PARAM_STICKY_RE = /([a-zA-Z][a-zA-Z0-9_-]*)="((?:\\["\\]|[^"\\])*)"/y;
+
+function isValidIsoTimestamp(v) {
+  if (typeof v !== 'string') return false;
+  const m = ISO_UTC_RE.exec(v);
+  if (!m) return false;
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  const hh = Number(m[4]), mm = Number(m[5]), ss = Number(m[6]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 || ss > 59) return false;
+  const cal = new Date(Date.UTC(y, mo - 1, d));
+  if (cal.getUTCFullYear() !== y || cal.getUTCMonth() !== mo - 1 || cal.getUTCDate() !== d) return false;
+  return Number.isFinite(Date.parse(v));
+}
 
 function hasRepeatedJsonKeys(raw) {
   const stack = [];
@@ -98,6 +96,7 @@ function decodeStrictJson(encoded) {
   if (typeof encoded !== 'string' || encoded.length > 32768) return null;
   const raw = encoded.trim();
   if (!raw) return null;
+  if (/[+/]/.test(raw) && /[-_]/.test(raw)) return null;
   const norm = raw.replace(/-/g, '+').replace(/_/g, '/');
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(norm)) return null;
   if (norm.includes('=') && norm.length % 4 !== 0) return null;
@@ -105,8 +104,10 @@ function decodeStrictJson(encoded) {
   if (rem === 1) return null;
   const padded = rem ? norm + '='.repeat(4 - rem) : norm;
   try {
-    const bytes = Uint8Array.from(atob(padded), c => c.charCodeAt(0));
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    const bin = atob(padded);
+    if (btoa(bin) !== padded) return null;
+    const bytes = Uint8Array.from(bin, c => c.charCodeAt(0));
+    const text = UTF8_FATAL.decode(bytes);
     const parsed = JSON.parse(text);
     if (hasRepeatedJsonKeys(text)) return null;
     return parsed;
@@ -149,7 +150,7 @@ export function parseMppChallenge(headerValue, endpoint, expectedAmountAtomic = 
   if (params.method !== 'tempo' || params.intent !== 'charge') return null;
   if (!params.realm || params.realm.toLowerCase() !== expectedHost) return null;
   if (!params.id || !/^[A-Za-z0-9_-]{16,128}$/.test(params.id)) return null;
-  if (params.expires && (!ISO_UTC_RE.test(params.expires) || !Number.isFinite(Date.parse(params.expires)))) return null;
+  if (params.expires && !isValidIsoTimestamp(params.expires)) return null;
   const req = decodeStrictJson(params.request);
   if (!req || typeof req !== 'object' || Array.isArray(req)) return null;
   if (typeof req.amount !== 'string' || !/^[1-9]\d{0,17}$/.test(req.amount)) return null;
@@ -192,7 +193,7 @@ export function readQuote(body, headers, endpoint) {
   const expected = JSON.stringify(offers);
   for (const name of ['payment-required', 'x-payment-required']) {
     const value = headers.get(name);
-    if (value !== null && JSON.stringify(publicOffers(decode(value), endpoint)) !== expected) return null;
+    if (value !== null && JSON.stringify(publicOffers(decodeStrictJson(value), endpoint)) !== expected) return null;
   }
   const mppOffer = parseMppChallenge(headers.get('www-authenticate'), endpoint, offers[0].amountAtomic);
   return mppOffer ? { status: 'quote', offers, mppOffers: [mppOffer] } : { status: 'quote', offers };
@@ -215,33 +216,50 @@ function decodeMppReceipt(response, credential) {
   if (receipt.status !== 'success' || receipt.method !== 'tempo') return unknownPayment();
   const ref = receipt.reference;
   if (typeof ref !== 'string' || !/^0x[0-9a-f]{64}$/i.test(ref)) return unknownPayment();
-  if (receipt.timestamp !== undefined &&
-      (typeof receipt.timestamp !== 'string' || !ISO_UTC_RE.test(receipt.timestamp) || !Number.isFinite(Date.parse(receipt.timestamp)))) {
+  if (receipt.timestamp !== undefined && !isValidIsoTimestamp(receipt.timestamp)) {
     return unknownPayment();
   }
+  if (receipt.challengeId !== undefined && typeof receipt.challengeId !== 'string') return unknownPayment();
+  if (receipt.id !== undefined && typeof receipt.id !== 'string') return unknownPayment();
+  if (receipt.challengeId !== undefined && receipt.id !== undefined && receipt.challengeId !== receipt.id) {
+    return unknownPayment();
+  }
+  const receiptCid = receipt.challengeId ?? receipt.id;
   let amountUsdc;
   if (typeof credential === 'string' && credential.trim()) {
     const rawToken = credential.trim().replace(/^Payment\s+/i, '');
     const cred = decodeStrictJson(rawToken);
     if (!cred || typeof cred !== 'object' || Array.isArray(cred)) return unknownPayment();
-    if (cred.challenge !== undefined) {
-      if (!cred.challenge || typeof cred.challenge !== 'object' || Array.isArray(cred.challenge)) return unknownPayment();
-      if (cred.challenge.method !== undefined && cred.challenge.method !== 'tempo') return unknownPayment();
-      if (cred.challenge.intent !== undefined && cred.challenge.intent !== 'charge') return unknownPayment();
-      if (cred.challenge.request !== undefined) {
-        if (typeof cred.challenge.request !== 'string') return unknownPayment();
-        const req = decodeStrictJson(cred.challenge.request);
-        if (!req || typeof req !== 'object' || Array.isArray(req) ||
-            typeof req.amount !== 'string' || !/^[1-9]\d{0,17}$/.test(req.amount) ||
-            typeof req.currency !== 'string' || req.currency.toLowerCase() !== TEMPO_USDC_E ||
-            req.methodDetails?.chainId !== TEMPO_CHAIN_ID) {
-          return unknownPayment();
-        }
-        amountUsdc = formatAtomicUsdc(req.amount);
+    if (!cred.challenge || typeof cred.challenge !== 'object' || Array.isArray(cred.challenge)) return unknownPayment();
+    if (cred.challenge.method !== 'tempo' || cred.challenge.intent !== 'charge') return unknownPayment();
+    if (receiptCid !== undefined) {
+      if (typeof cred.challenge.id !== 'string' || cred.challenge.id !== receiptCid) {
+        return unknownPayment();
       }
     }
-    if (cred.payload?.type === 'hash') {
-      if (typeof cred.payload.hash !== 'string' || cred.payload.hash.toLowerCase() !== ref.toLowerCase()) {
+    if (cred.challenge.request !== undefined) {
+      if (typeof cred.challenge.request !== 'string') return unknownPayment();
+      const req = decodeStrictJson(cred.challenge.request);
+      if (!req || typeof req !== 'object' || Array.isArray(req) ||
+          typeof req.amount !== 'string' || !/^[1-9]\d{0,17}$/.test(req.amount) ||
+          typeof req.currency !== 'string' || req.currency.toLowerCase() !== TEMPO_USDC_E ||
+          typeof req.recipient !== 'string' || !/^0x[0-9a-f]{40}$/i.test(req.recipient) ||
+          req.methodDetails?.chainId !== TEMPO_CHAIN_ID) {
+        return unknownPayment();
+      }
+      amountUsdc = formatAtomicUsdc(req.amount);
+    }
+    if (cred.payload !== undefined) {
+      if (!cred.payload || typeof cred.payload !== 'object' || Array.isArray(cred.payload)) return unknownPayment();
+      if (cred.payload.type === 'hash') {
+        if (typeof cred.payload.hash !== 'string' || cred.payload.hash.toLowerCase() !== ref.toLowerCase()) {
+          return unknownPayment();
+        }
+      } else if (cred.payload.type === 'transaction') {
+        if (typeof cred.payload.signature !== 'string' || !cred.payload.signature.trim()) {
+          return unknownPayment();
+        }
+      } else {
         return unknownPayment();
       }
     }
@@ -289,14 +307,14 @@ export function paymentResult(response, body, signature, protocol = null) {
   const primary = response.headers.get('payment-response');
   const legacy = response.headers.get('x-payment-response');
   const mppHeader = response.headers.get('payment-receipt');
-  const request = decode(signature);
+  const request = decodeStrictJson(signature);
   const isX402Request = request?.x402Version === 2;
   const looksLikeX402 = request !== null && typeof request === 'object' && !Array.isArray(request) &&
     (request.x402Version !== undefined || request.accepted !== undefined);
   if (protocol !== 'x402' && mppHeader !== null && primary === null && legacy === null && !looksLikeX402) {
     return decodeMppReceipt(response, signature);
   }
-  const receipt = decode(primary || legacy);
+  const receipt = decodeStrictJson(primary || legacy);
   const accepted = offer(request?.accepted);
   const tx = receipt?.transaction;
   if (mppHeader !== null || (primary && legacy && primary !== legacy) || !isX402Request || !accepted ||
