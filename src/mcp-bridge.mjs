@@ -3,7 +3,9 @@ import { UltrathinkClient } from './client.mjs';
 
 const MAX_CONCURRENCY = 8;
 const MAX_QUEUE_DEPTH = 128;
+const MAX_QUEUE_BYTES = 4 * 1024 * 1024;
 const MAX_PENDING_WRITES = 256;
+const MAX_PENDING_WRITE_BYTES = 16 * 1024 * 1024;
 const MAX_LINE_BYTES = 1024 * 1024;
 const OVERSIZED_FRAME_ERROR = {
   jsonrpc: '2.0',
@@ -31,8 +33,10 @@ export function startMcpStdioBridge(options = {}) {
 
   const bridge = new EventEmitter();
   const queue = [];
+  let queueBytes = 0;
   const inFlight = new Set();
   const pendingWrites = [];
+  let pendingWriteBytes = 0;
   let lineChunks = [];
   let lineBytes = 0;
   let pendingCrAtCap = false;
@@ -46,24 +50,43 @@ export function startMcpStdioBridge(options = {}) {
   let pendingOverflowLogged = false;
   let drainListenerAttached = false;
   let outputErrorListenersAttached = false;
+  let errListenerAttached = false;
+  const closeController = new AbortController();
   let resolveDrained;
   const drained = new Promise((resolve) => { resolveDrained = resolve; });
 
+  function onErrOutError() { /* swallow async EPIPE on closed stderr */ }
+  function detachErrListeners() {
+    if (!errListenerAttached) return;
+    errListenerAttached = false;
+    detach(errOut, 'error', onErrOutError);
+  }
+  if (typeof errOut?.on === 'function') {
+    errListenerAttached = true;
+    errOut.on('error', onErrOutError);
+  }
+
   function safeErrWrite(msg) {
+    if (!errOut || errOut.destroyed || errOut.writableEnded) return;
     try {
-      errOut?.write?.(msg);
+      errOut.write?.(msg);
     } catch { /* ignore stderr EPIPE / closed stream */ }
   }
 
   function maybeFinish() {
     if ((inputEnded || outputClosed) && queue.length === 0 && inFlight.size === 0 && !outputBackpressured && pendingWrites.length === 0) {
+      detachDrainListeners();
+      detachOutputErrorListeners();
+      detachErrListeners();
       resolveDrained();
     }
   }
 
   function updateInputFlow() {
     if (closed || inputEnded || outputClosed) return;
-    const shouldPause = userPaused || outputBackpressured || (inFlight.size + queue.length >= MAX_CONCURRENCY);
+    const shouldPause = userPaused || outputBackpressured ||
+      (inFlight.size + queue.length >= MAX_CONCURRENCY) ||
+      (queueBytes >= MAX_QUEUE_BYTES);
     if (shouldPause && !inputPaused) {
       inputPaused = true;
       input.pause?.();
@@ -91,11 +114,14 @@ export function startMcpStdioBridge(options = {}) {
     detachOutputErrorListeners();
     outputClosed = true;
     outputBackpressured = false;
+    closeController.abort();
     queue.length = 0;
+    queueBytes = 0;
     while (pendingWrites.length > 0) {
       const item = pendingWrites.shift();
       item.resolve?.();
     }
+    pendingWriteBytes = 0;
     inputEnded = true;
     lineChunks = [];
     lineBytes = 0;
@@ -134,6 +160,7 @@ export function startMcpStdioBridge(options = {}) {
     outputBackpressured = false;
     while (pendingWrites.length > 0 && !outputClosed) {
       const item = pendingWrites.shift();
+      pendingWriteBytes = Math.max(0, pendingWriteBytes - item.bytes);
       if (item.data !== null) {
         const ok = safeWrite(item.data);
         if (outputClosed) {
@@ -143,13 +170,15 @@ export function startMcpStdioBridge(options = {}) {
         if (ok === false && typeof output.once === 'function') {
           outputBackpressured = true;
           attachDrainListeners();
-          pendingWrites.unshift({ data: null, resolve: item.resolve });
+          pendingWrites.unshift({ data: null, bytes: 0, resolve: item.resolve });
           break;
         }
       }
       item.resolve?.();
     }
-    if (pendingWrites.length < MAX_PENDING_WRITES) pendingOverflowLogged = false;
+    if (pendingWrites.length < MAX_PENDING_WRITES && pendingWriteBytes < MAX_PENDING_WRITE_BYTES) {
+      pendingOverflowLogged = false;
+    }
     updateInputFlow();
     maybeFinish();
   }
@@ -157,16 +186,18 @@ export function startMcpStdioBridge(options = {}) {
   function writeFrame(payload) {
     if (outputClosed) return null;
     const data = `${JSON.stringify(payload)}\n`;
+    const dataBytes = Buffer.byteLength(data, 'utf8');
     if (outputBackpressured) {
-      if (pendingWrites.length >= MAX_PENDING_WRITES) {
+      if (pendingWrites.length >= MAX_PENDING_WRITES || pendingWriteBytes + dataBytes > MAX_PENDING_WRITE_BYTES) {
         if (!pendingOverflowLogged) {
           pendingOverflowLogged = true;
           safeErrWrite('[ultrathink-decision-desk] output backpressure cap reached; dropping frames until drain\n');
         }
         return null;
       }
+      pendingWriteBytes += dataBytes;
       return new Promise((resolve) => {
-        pendingWrites.push({ data, resolve });
+        pendingWrites.push({ data, bytes: dataBytes, resolve });
       });
     }
     const ok = safeWrite(data);
@@ -176,7 +207,7 @@ export function startMcpStdioBridge(options = {}) {
       updateInputFlow();
       attachDrainListeners();
       return new Promise((resolve) => {
-        pendingWrites.push({ data: null, resolve });
+        pendingWrites.push({ data: null, bytes: 0, resolve });
       });
     }
     return null;
@@ -232,12 +263,13 @@ export function startMcpStdioBridge(options = {}) {
     }
 
     try {
-      const resp = await client.mcpRequest(msg);
-      if (!isNotification && resp) {
+      const resp = await client.mcpRequest(msg, { signal: closeController.signal });
+      if (!isNotification && resp && !outputClosed) {
         const wait = writeFrame(resp);
         if (wait) await wait;
       }
     } catch (err) {
+      if (outputClosed || closeController.signal.aborted) return;
       safeErrWrite(`[ultrathink-decision-desk] upstream error: ${err?.message || String(err)}\n`);
       if (!isNotification) {
         const wait = writeFrame({
@@ -252,9 +284,10 @@ export function startMcpStdioBridge(options = {}) {
 
   function pump() {
     while (inFlight.size < MAX_CONCURRENCY && queue.length > 0) {
-      const line = queue.shift();
+      const entry = queue.shift();
+      queueBytes = Math.max(0, queueBytes - entry.bytes);
       let task;
-      task = handleLine(line)
+      task = handleLine(entry.line)
         .catch((err) => {
           safeErrWrite(`[ultrathink-decision-desk] bridge error: ${err?.message || String(err)}\n`);
         })
@@ -274,7 +307,8 @@ export function startMcpStdioBridge(options = {}) {
     if (closed || outputClosed) return;
     bridge.emit('line', line);
     if (closed || outputClosed) return;
-    if (queue.length >= MAX_QUEUE_DEPTH) {
+    const lineByteLen = Buffer.byteLength(line, 'utf8');
+    if (queue.length >= MAX_QUEUE_DEPTH || queueBytes + lineByteLen > MAX_QUEUE_BYTES) {
       const trimmed = line.trim();
       if (!trimmed) return;
       let reqId = null;
@@ -288,11 +322,12 @@ export function startMcpStdioBridge(options = {}) {
       writeFrame({
         jsonrpc: '2.0',
         id: reqId,
-        error: { code: -32000, message: 'Bridge overloaded: pending request queue cap exceeded' },
+        error: { code: -32000, message: 'Server overloaded: pending request queue cap exceeded' },
       });
       return;
     }
-    queue.push(line);
+    queue.push({ line, bytes: lineByteLen });
+    queueBytes += lineByteLen;
     pump();
   }
 
@@ -438,7 +473,9 @@ export function startMcpStdioBridge(options = {}) {
     if (closed && outputClosed) return;
     outputClosed = true;
     inputEnded = true;
+    closeController.abort();
     queue.length = 0;
+    queueBytes = 0;
     lineChunks = [];
     lineBytes = 0;
     pendingCrAtCap = false;
@@ -449,6 +486,7 @@ export function startMcpStdioBridge(options = {}) {
       const item = pendingWrites.shift();
       item.resolve?.();
     }
+    pendingWriteBytes = 0;
     detachOutputErrorListeners();
     input.pause?.();
     emitCloseOnce();

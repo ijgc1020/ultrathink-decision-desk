@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { UltrathinkClient } from '../index.mjs';
 import { parseMppChallenge, paymentResult, readQuote } from '../src/payment.mjs';
+import { hasRepeatedJsonKeys } from '../src/result-json.mjs';
 
 const origin = 'https://gateway.invalid';
 const base = { network: 'eip155:8453', scheme: 'exact', asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', amount: '20000', payTo: '0x' + 'b'.repeat(40) };
@@ -173,7 +174,7 @@ test('quote parses dual-protocol Tempo MPP WWW-Authenticate challenge and reject
     methodDetails: { chainId: 4217 },
     recipient: base.payTo,
   });
-  const wwwValid = `Payment id="challengeId1234567890abcdef", realm="gateway.invalid", method="tempo", intent="charge", request="${tempoReq}", expires="2026-12-25T00:00:00.000Z"`;
+  const wwwValid = `Payment id="challengeId1234567890abcdef", realm="gateway.invalid", method="tempo", intent="charge", request="${tempoReq}", expires="2099-12-31T23:59:59.000Z"`;
   const q = await client(async () => Response.json(body, {
     status: 402,
     headers: { 'payment-required': encode(body), 'www-authenticate': wwwValid },
@@ -196,7 +197,7 @@ test('quote parses dual-protocol Tempo MPP WWW-Authenticate challenge and reject
     `Payment id="challengeId1234567890abcdef", realm="gateway.invalid", method="tempo", intent="charge", request="${b64u({ amount: '20000', currency: '0x20C000000000000000000000b9537d11c60E8b50', methodDetails: { chainId: 1 }, recipient: base.payTo })}"`,
     `Payment id="short", realm="gateway.invalid", method="tempo", intent="charge", request="${tempoReq}"`,
     `${wwwValid}, ID="evilChallengeId1234567890"`,
-    wwwValid.replace('2026-12-25T00:00:00.000Z', '1'),
+    wwwValid.replace('2099-12-31T23:59:59.000Z', '1'),
     `Payment id="challengeId1234567890abcdef", realm="gateway.invalid", method="tempo", intent="charge", request="${dupReq}"`,
     redosHdr,
   ]) {
@@ -225,21 +226,22 @@ test('P1-11: parseMppChallenge unescapes RFC 9110 quoted-pairs in a single pass'
   assert.equal(parseMppChallenge(trailingBackslashRealm, endpoint, '20000'), null);
 
   // description="x\\\"y" MUST unescape in single pass to x\"y (backslash + quote)
+  const testNowMs = Date.parse('2026-12-24T00:00:00.000Z');
   const escapedDesc = `Payment id="challengeId1234567890abcdef", realm="gateway.invalid", method="tempo", intent="charge", request="${tempoReq}", description="x\\\\\\"y", expires="2026-12-25T00:00:00.000Z"`;
-  const parsed = parseMppChallenge(escapedDesc, endpoint, '20000');
+  const parsed = parseMppChallenge(escapedDesc, endpoint, '20000', testNowMs);
   assert.ok(parsed);
   assert.equal(parsed.description, 'x\\"y');
   assert.equal(parsed.expires, '2026-12-25T00:00:00.000Z');
 
   // Escaped backslash right before closing quote must not swallow subsequent parameters
   const trailingBackslashDesc = `Payment id="challengeId1234567890abcdef", realm="gateway.invalid", method="tempo", intent="charge", request="${tempoReq}", description="trail\\\\", expires="2026-12-25T00:00:00.000Z"`;
-  const parsedTrail = parseMppChallenge(trailingBackslashDesc, endpoint, '20000');
+  const parsedTrail = parseMppChallenge(trailingBackslashDesc, endpoint, '20000', testNowMs);
   assert.ok(parsedTrail);
   assert.equal(parsedTrail.description, 'trail\\');
   assert.equal(parsedTrail.expires, '2026-12-25T00:00:00.000Z');
 
   // Control chars in WWW-Authenticate header fail closed
-  assert.equal(parseMppChallenge(escapedDesc + '\r\nX-Evil: 1', endpoint, '20000'), null);
+  assert.equal(parseMppChallenge(escapedDesc + '\r\nX-Evil: 1', endpoint, '20000', testNowMs), null);
 });
 
 test('P1-11: paymentResult decodes MPP Payment-Receipt and preserves x402 backward compatibility', () => {
@@ -584,5 +586,119 @@ test('Red-Team P2: decodeStrictJson rejects mixed base64/base64url and non-canon
     paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': agreeingReceipt } }), { company: 'AMD' }, validCred, 'mpp').status,
     'gateway_reported',
     'agreeing challengeId and id matching credential must succeed',
+  );
+
+  // 4) Omega v3: reject empty/invalid challengeId and missing payload in decodeMppReceipt
+  const emptyCidReceipt = b64u({ method: 'tempo', reference: txHash, status: 'success', challengeId: '' });
+  const emptyCidCred = b64u({ challenge: { id: '', method: 'tempo', intent: 'charge' }, payload: { type: 'transaction', signature: '0x76aa' } });
+  const noPayloadCred = b64u({ challenge: { id: cid, method: 'tempo', intent: 'charge' } });
+  assert.equal(paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': emptyCidReceipt } }), { company: 'AMD' }, 'Payment ' + emptyCidCred, 'mpp').status, 'unknown');
+  assert.equal(paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': agreeingReceipt } }), { company: 'AMD' }, 'Payment ' + noPayloadCred, 'mpp').status, 'unknown');
+});
+
+test('v1.7.5: MPP expiration enforcement (expires <= nowMs rejected, +1000ms accepted), identical dual headers, and escaped \\u0061 duplicate keys', () => {
+  const endpoint = `${origin}/v1/x402/equity-dd`;
+  const b64u = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const tempoReq = b64u({
+    amount: '20000',
+    currency: '0x20C000000000000000000000b9537d11c60E8b50',
+    methodDetails: { chainId: 4217 },
+    recipient: base.payTo,
+  });
+  const nowMs = Date.parse('2026-12-25T12:00:00.000Z');
+  const mkHdr = (exp) => `Payment id="challengeId1234567890abcdef", realm="gateway.invalid", method="tempo", intent="charge", request="${tempoReq}", expires="${exp}"`;
+
+  // Expired (expires < nowMs) and boundary (expires === nowMs) MUST return null
+  assert.equal(parseMppChallenge(mkHdr(new Date(nowMs - 1000).toISOString()), endpoint, '20000', nowMs), null);
+  assert.equal(parseMppChallenge(mkHdr(new Date(nowMs).toISOString()), endpoint, '20000', nowMs), null);
+  assert.equal(parseMppChallenge(mkHdr(''), endpoint, '20000', nowMs), null);
+
+  // Strictly future (expires === nowMs + 1000) MUST pass
+  const futureExp = new Date(nowMs + 1000).toISOString();
+  const validMpp = parseMppChallenge(mkHdr(futureExp), endpoint, '20000', nowMs);
+  assert.ok(validMpp);
+  assert.equal(validMpp.expires, futureExp);
+  assert.equal(validMpp.amountUsdc, '0.02');
+
+  // readQuote forwards nowMs and skips duplicate decode when payment-required === x-payment-required
+  const body = challenge('/v1/x402/equity-dd', [base, sol]);
+  const encodedBody = encode(body);
+  const expiredQuote = readQuote(
+    body,
+    new Headers({
+      'payment-required': encodedBody,
+      'x-payment-required': encodedBody,
+      'www-authenticate': mkHdr(new Date(nowMs).toISOString()),
+    }),
+    endpoint,
+    nowMs,
+  );
+  assert.ok(expiredQuote);
+  assert.equal(expiredQuote.offers.length, 2);
+  assert.equal(expiredQuote.mppOffers, undefined, 'expired MPP offer must be omitted from readQuote');
+
+  const freshQuote = readQuote(
+    body,
+    new Headers({
+      'payment-required': encodedBody,
+      'x-payment-required': encodedBody,
+      'www-authenticate': mkHdr(futureExp),
+    }),
+    endpoint,
+    nowMs,
+  );
+  assert.ok(freshQuote);
+  assert.equal(freshQuote.mppOffers?.length, 1);
+  assert.equal(freshQuote.mppOffers[0].expires, futureExp);
+
+  // Mismatched x-payment-required still fails closed
+  const alteredBody = challenge('/v1/x402/equity-dd', [{ ...base, amount: '30000' }]);
+  assert.equal(
+    readQuote(
+      body,
+      new Headers({ 'payment-required': encodedBody, 'x-payment-required': encode(alteredBody) }),
+      endpoint,
+      nowMs,
+    ),
+    null,
+  );
+
+  // Escaped \u0061 duplicate keys caught in optimized hasRepeatedJsonKeys & decodeStrictJson
+  assert.equal(hasRepeatedJsonKeys('{"a":1,"\\u0061":2}'), true);
+  assert.equal(hasRepeatedJsonKeys('{"\\u0061":1,"a":2}'), true);
+  assert.equal(hasRepeatedJsonKeys('{"a":1,"\\u0062":2}'), false);
+  assert.equal(hasRepeatedJsonKeys('{"nested":{"k":1,"\\u006b":2}}'), true);
+  const escDupReq = Buffer.from(
+    `{"\\u0061mount":"999999","amount":"20000","currency":"0x20C000000000000000000000b9537d11c60E8b50","methodDetails":{"chainId":4217},"recipient":"${base.payTo}"}`,
+  ).toString('base64url');
+  assert.equal(
+    parseMppChallenge(`Payment id="challengeId1234567890abcdef", realm="gateway.invalid", method="tempo", intent="charge", request="${escDupReq}"`, endpoint, '20000', nowMs),
+    null,
+  );
+  const escDupX402 = Buffer.from(
+    `{"x402Version":2,"resource":{"url":"${endpoint}"},"accepts":[{"\\u0061mount":"999999","amount":"20000","network":"${base.network}","scheme":"exact","asset":"${base.asset}","payTo":"${base.payTo}"}]}`,
+  ).toString('base64');
+  assert.equal(
+    readQuote(challenge('/v1/x402/equity-dd', [base]), new Headers({ 'payment-required': escDupX402 }), endpoint, nowMs),
+    null,
+  );
+
+  // Leading UTF-8 BOM (0xEF 0xBB 0xBF) in base64url payment-required & MPP payment-receipt MUST fail closed (RFC 8259 §8.1)
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const bomQuoteHdr = Buffer.concat([bom, Buffer.from(JSON.stringify(body), 'utf8')]).toString('base64url');
+  assert.equal(readQuote(body, new Headers({ 'payment-required': bomQuoteHdr }), endpoint, nowMs), null);
+  const txHash = '0x' + 'd'.repeat(64);
+  const mppReceiptPayload = JSON.stringify({ method: 'tempo', reference: txHash, status: 'success' });
+  const bomMppReceipt = Buffer.concat([bom, Buffer.from(mppReceiptPayload, 'utf8')]).toString('base64url');
+  const validMppReceiptClean = Buffer.from(mppReceiptPayload, 'utf8').toString('base64url');
+  const mppCred = 'Payment ' + b64u({ challenge: { id: 'challengeId1234567890abcdef', method: 'tempo', intent: 'charge' }, payload: { type: 'transaction', signature: '0x76aa' } });
+  assert.equal(
+    paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': validMppReceiptClean } }), { company: 'AMD' }, mppCred, 'mpp').status,
+    'gateway_reported',
+  );
+  assert.equal(
+    paymentResult(Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': bomMppReceipt } }), { company: 'AMD' }, mppCred, 'mpp').status,
+    'unknown',
+    'UTF-8 BOM prefixed MPP payment-receipt must fail closed',
   );
 });

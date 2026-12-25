@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { UltrathinkClient, exportTradesCsv } from '../index.mjs';
+import { parseRetryAfterMs } from '../src/client.mjs';
+import * as httpMod from '../src/http.mjs';
 import { readSavedResult } from '../src/saved-result.mjs';
 import { parseResultJson } from '../src/result-json.mjs';
 
@@ -509,4 +511,191 @@ test('preserved v1.7 perf options: actorsCacheTtlMs, toolsCacheTtlMs, and unsign
   assert.equal(signedRes.ok, false);
   assert.equal(signedRes.payment.status, 'not_settled');
   assert.equal(signedAttempts, 1);
+});
+
+test('v1.7.5: retry hardening (full jitter, delta-seconds & HTTP-date Retry-After <= 10s cap, retryable body cancel) & internal MAX_RESPONSE_BYTES', async () => {
+  // 1) Internal MAX_RESPONSE_BYTES is no longer exported from src/http.mjs
+  assert.equal('MAX_RESPONSE_BYTES' in httpMod, false);
+
+  // 2) parseRetryAfterMs supports delta-seconds, HTTP-date, and strictly caps <= 10_000 ms
+  const nowMs = Date.parse('2026-12-25T12:00:00.000Z');
+  assert.equal(parseRetryAfterMs('0', nowMs), 0);
+  assert.equal(parseRetryAfterMs('2', nowMs), 2000);
+  assert.equal(parseRetryAfterMs('1.5', nowMs), 1500);
+  assert.equal(parseRetryAfterMs('999999', nowMs), 10_000);
+  assert.equal(parseRetryAfterMs('10', nowMs), 10_000);
+  assert.equal(parseRetryAfterMs('11', nowMs), 10_000);
+  assert.equal(parseRetryAfterMs(new Date(nowMs + 3000).toUTCString(), nowMs), 3000);
+  assert.equal(parseRetryAfterMs(new Date(nowMs + 3600_000).toUTCString(), nowMs), 10_000);
+  assert.equal(parseRetryAfterMs(new Date(nowMs - 5000).toUTCString(), nowMs), 0);
+  assert.equal(parseRetryAfterMs('Friday, 25-Dec-26 12:00:05 GMT', nowMs), 5000);
+  assert.equal(parseRetryAfterMs('Fri Dec 25 12:00:05 2026', nowMs), 5000);
+  assert.equal(parseRetryAfterMs('soon 2099', nowMs), null);
+  assert.equal(parseRetryAfterMs('error 503', nowMs), null);
+  assert.equal(parseRetryAfterMs('retry 1', nowMs), null);
+  assert.equal(parseRetryAfterMs('Fri, 25 Dec 2026 12:00:05 GMT', NaN), null);
+  assert.equal(parseRetryAfterMs('-5', nowMs), null);
+  assert.equal(parseRetryAfterMs('not-a-date', nowMs), null);
+  assert.equal(parseRetryAfterMs('', nowMs), null);
+  assert.equal(parseRetryAfterMs(null, nowMs), null);
+
+  // 3) Retry-After: 999999 never stalls indefinitely (respects 10_000 ms cap and remaining timeout budget)
+  let hugeRaAttempts = 0;
+  const t0 = performance.now();
+  const cHugeRa = new UltrathinkClient({
+    baseUrl: origin,
+    apiKey: '',
+    paymentSignature: '',
+    maxRetries: 2,
+    timeoutMs: 120,
+    fetch: async () => {
+      hugeRaAttempts++;
+      return Response.json({ error: 'rate_limited' }, { status: 429, headers: { 'retry-after': '999999' } });
+    },
+  });
+  const hugeRes = await cHugeRa.equityDD('NVDA');
+  assert.equal(hugeRes.ok, false);
+  assert.equal(hugeRes.status, 429);
+  assert.equal(hugeRaAttempts, 1);
+  assert.ok(performance.now() - t0 < 100, 'Retry-After: 999999 must not stall');
+
+  // End-to-end proof that Retry-After: 999999 caps sleepAbortable delay strictly to 10_000 ms (never 999_999_000 ms)
+  const origSetTimeout = globalThis.setTimeout;
+  const retryDelays = [];
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms === 10_000) {
+      retryDelays.push(ms);
+      return origSetTimeout(fn, 0, ...args);
+    }
+    return origSetTimeout(fn, ms, ...args);
+  };
+  try {
+    let capAttempts = 0;
+    const cCap = new UltrathinkClient({
+      baseUrl: origin,
+      apiKey: '',
+      paymentSignature: '',
+      maxRetries: 1,
+      timeoutMs: 25_000,
+      fetch: async () => {
+        capAttempts++;
+        if (capAttempts === 1) {
+          return Response.json({ error: 'rate_limited' }, { status: 429, headers: { 'retry-after': '999999' } });
+        }
+        return Response.json({ ok: true, capped: true });
+      },
+    });
+    const capRes = await cCap.equityDD('NVDA');
+    assert.equal(capRes.ok, true);
+    assert.equal(capAttempts, 2);
+    assert.deepEqual(retryDelays, [10_000], 'Retry-After: 999999 must schedule exact 10_000 ms cap');
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+  }
+
+  // 4) HTTP-date Retry-After triggers retry and recovers cleanly (including future HTTP-date)
+  let httpDateAttempts = 0;
+  const origSetTimeout2 = globalThis.setTimeout;
+  const httpDateDelays = [];
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (typeof ms === 'number' && ms > 0 && ms <= 10_000) {
+      httpDateDelays.push(ms);
+      return origSetTimeout2(fn, 0, ...args);
+    }
+    return origSetTimeout2(fn, ms, ...args);
+  };
+  try {
+    const cDate = new UltrathinkClient({
+      baseUrl: origin,
+      apiKey: '',
+      paymentSignature: '',
+      maxRetries: 1,
+      timeoutMs: 25_000,
+      fetch: async () => {
+        httpDateAttempts++;
+        if (httpDateAttempts === 1) {
+          return Response.json({ error: 'busy' }, {
+            status: 503,
+            headers: { 'retry-after': new Date(Date.now() + 5000).toUTCString() },
+          });
+        }
+        return Response.json({ ok: true, recovered: 'http-date' });
+      },
+    });
+    const dateRes = await cDate.equityDD('NVDA');
+    assert.equal(dateRes.ok, true);
+    assert.equal(httpDateAttempts, 2);
+    assert.equal(httpDateDelays.length, 1);
+    assert.ok(httpDateDelays[0] >= 3000 && httpDateDelays[0] <= 6000, `expected ~5000ms HTTP-date delay, got ${httpDateDelays[0]}`);
+  } finally {
+    globalThis.setTimeout = origSetTimeout2;
+  }
+
+  // 5) Retryable 503/429 error response bodies are cancelled WITHOUT buffering/reading up to 8 MiB before retrying
+  for (const status of [429, 503]) {
+    let attempts = 0;
+    let bodyCancelled = false;
+    let readsAttempted = 0;
+    const cCancel = new UltrathinkClient({
+      baseUrl: origin,
+      apiKey: '',
+      paymentSignature: '',
+      maxRetries: 1,
+      fetch: async () => {
+        attempts++;
+        if (attempts === 1) {
+          return {
+            ok: false,
+            status,
+            headers: new Headers({ 'retry-after': '0', 'content-length': String(8 * 1024 * 1024) }),
+            body: {
+              getReader() {
+                readsAttempted++;
+                throw new Error('retryable response body must not be buffered before retry');
+              },
+              async cancel() { bodyCancelled = true; },
+            },
+            async text() {
+              readsAttempted++;
+              throw new Error('retryable response text() must not be read before retry');
+            },
+          };
+        }
+        return Response.json({ ok: true, recovered: status });
+      },
+    });
+    const res = await cCancel.equityDD('NVDA');
+    assert.equal(res.ok, true);
+    assert.equal(attempts, 2);
+    assert.equal(bodyCancelled, true, `status ${status} retry must cancel error body`);
+    assert.equal(readsAttempted, 0, `status ${status} retry must not read error body before retrying`);
+  }
+
+  // 6) Full jitter uses Math.random() instead of deterministic 150 * (2 ** attempt)
+  const origRandom = Math.random;
+  let randomCalls = 0;
+  Math.random = () => { randomCalls++; return 0; };
+  try {
+    let jitterAttempts = 0;
+    const tJitter = performance.now();
+    const cJitter = new UltrathinkClient({
+      baseUrl: origin,
+      apiKey: '',
+      paymentSignature: '',
+      maxRetries: 2,
+      fetch: async () => {
+        jitterAttempts++;
+        if (jitterAttempts === 1) return Response.json({ error: 'gw' }, { status: 502 });
+        if (jitterAttempts === 2) throw new Error('transient network error');
+        return Response.json({ ok: true, jitter: true });
+      },
+    });
+    const jitterRes = await cJitter.equityDD('NVDA');
+    assert.equal(jitterRes.ok, true);
+    assert.equal(jitterAttempts, 3);
+    assert.equal(randomCalls, 2, 'full jitter must consult Math.random() on both HTTP 5xx and transport retries');
+    assert.ok(performance.now() - tJitter < 100, 'Math.random()===0 full jitter must yield 0ms delay (not deterministic 450ms)');
+  } finally {
+    Math.random = origRandom;
+  }
 });

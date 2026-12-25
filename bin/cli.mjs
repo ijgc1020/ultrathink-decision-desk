@@ -276,6 +276,7 @@ const options = free || ['bench', 'quote', 'actors'].includes(cmd)
 
 async function run() {
   if (!cmd || cmd === 'mcp' || cmd === '--toolset' || cmd.startsWith('--toolset=')) {
+    if (asJson) throw new Error('The stdio MCP bridge speaks JSON-RPC directly; remove --json or specify a subcommand.');
     const mcpArgs = cmd === 'mcp' ? cleanArgs.slice(1) : cleanArgs;
     const mcpOptions = parseMcpArgs(mcpArgs, 'Usage: mcp [--toolset NAME] [--free]');
     const bridge = startMcpStdioBridge({ ...options, ...mcpOptions });

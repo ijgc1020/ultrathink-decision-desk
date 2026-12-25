@@ -907,3 +907,164 @@ test('Red-Team P1: bridge.close() with in-flight RPC and backpressured output pr
   assert.equal(outStream.listenerCount('close'), 0, 'no output close listener may remain attached after bridge.close()');
   assert.equal(outStream.listenerCount('error'), 0, 'no output error listener may remain attached after bridge.close()');
 });
+
+test('Omega v3: MCP bridge detaches output/stderr listeners on normal EOF, aborts in-flight RPC on close, guards stderr EPIPE, and CLI rejects bare --json', async () => {
+  // 1) Normal stdin EOF detaches output close/error & stderr error listeners (zero leak across repeated sessions)
+  const sharedOut = new EventEmitter();
+  sharedOut.write = () => true;
+  const sharedErr = new EventEmitter();
+  sharedErr.write = () => true;
+  const c = new UltrathinkClient({
+    baseUrl: origin, apiKey: '', paymentSignature: '', paymentAuthorization: '',
+    fetch: async () => Response.json({ jsonrpc: '2.0', id: 1, result: {} }),
+  });
+  for (let i = 0; i < 3; i++) {
+    const inp = new EventEmitter();
+    inp.pause = () => {};
+    inp.resume = () => {};
+    const br = startMcpStdioBridge({ client: c, input: inp, output: sharedOut, stderr: sharedErr });
+    inp.emit('end');
+    await br.drained;
+  }
+  assert.equal(sharedOut.listenerCount('close'), 0);
+  assert.equal(sharedOut.listenerCount('error'), 0);
+  assert.equal(sharedErr.listenerCount('error'), 0);
+
+  // 2) bridge.close() immediately aborts in-flight mcpRequest via AbortSignal so drained resolves without hanging 25s
+  let signalAborted = false;
+  const hangingClient = new UltrathinkClient({
+    baseUrl: origin, apiKey: '', paymentSignature: '', paymentAuthorization: '', timeoutMs: 25000,
+    fetch: async (_u, init) => new Promise((_res, rej) => {
+      init.signal.addEventListener('abort', () => { signalAborted = true; rej(new Error('aborted')); }, { once: true });
+    }),
+  });
+  const hIn = new EventEmitter();
+  hIn.pause = () => {};
+  hIn.resume = () => {};
+  const hOut = new EventEmitter();
+  hOut.write = () => true;
+  const hErr = new EventEmitter();
+  hErr.write = () => { hErr.emit('error', new Error('EPIPE_STDERR')); return false; };
+  const hBridge = startMcpStdioBridge({ client: hangingClient, input: hIn, output: hOut, stderr: hErr });
+  hIn.emit('data', Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 77, method: 'tools/list' }) + '\n'));
+  hBridge.close();
+  await hBridge.drained;
+  assert.equal(signalAborted, true);
+
+  // 3) CLI rejects bare --json (does not silently launch stdio MCP bridge)
+  const badJson = runCli(['--json']);
+  assert.equal(badJson.status, 1);
+  assert.match(badJson.stderr, /stdio MCP bridge/);
+
+  // 4) SSRF blocks traefik.me and localho.st
+  await assert.rejects(() => c.webExtract('https://127.0.0.1.traefik.me/'), TypeError);
+  await assert.rejects(() => c.webExtract('https://app.localho.st/'), TypeError);
+});
+
+test('v1.7.5: MCP bridge enforces 4 MiB queueBytes cap (-32000 Server overloaded) and 16 MiB pendingWriteBytes cap; userAgent is 1.7.5', async () => {
+  assert.equal(pkg.version, '1.7.5');
+  assert.equal(new UltrathinkClient({ baseUrl: origin, apiKey: '', paymentSignature: '' }).userAgent, 'ultrathink-decision-desk/1.7.5');
+
+  // 1) queueBytes cap (4 MiB): 8 slow in-flight requests + 6 x ~900 KiB queued requests (< 128 count, > 4 MiB bytes)
+  let releaseHold;
+  const hold = new Promise((r) => { releaseHold = r; });
+  let dispatched = 0;
+  const slowClient = new UltrathinkClient({
+    baseUrl: origin,
+    apiKey: '',
+    paymentSignature: '',
+    paymentAuthorization: '',
+    fetch: async (_url, init) => {
+      dispatched++;
+      const req = JSON.parse(init.body);
+      await hold;
+      return Response.json({ jsonrpc: '2.0', id: req.id, result: { ok: true } });
+    },
+  });
+
+  const qIn = new EventEmitter();
+  qIn.pause = () => {};
+  qIn.resume = () => {};
+  const qOut = new EventEmitter();
+  const qWritten = [];
+  qOut.write = (chunk) => { qWritten.push(chunk); return true; };
+  const qBridge = startMcpStdioBridge({ client: slowClient, input: qIn, output: qOut, stderr: new PassThrough() });
+
+  // Fill all 8 concurrency slots first
+  const initial8 = Array.from({ length: 8 }, (_, i) =>
+    JSON.stringify({ jsonrpc: '2.0', id: i + 1, method: 'tools/list' }),
+  ).join('\n') + '\n';
+  qIn.emit('data', Buffer.from(initial8));
+  assert.equal(dispatched, 8);
+
+  // Now send 6 x ~900 KiB requests + 1 large notification (~900 KiB) in one chunk -> 4 fit (~3.6 MiB <= 4 MiB), 5th & 6th overflow byte cap!
+  const pad900k = 'x'.repeat(900 * 1024);
+  const bigBatch = [
+    ...Array.from({ length: 6 }, (_, i) =>
+      JSON.stringify({ jsonrpc: '2.0', id: 100 + i, method: 'tools/list', params: { pad: pad900k } }),
+    ),
+    JSON.stringify({ jsonrpc: '2.0', method: 'notifications/progress', params: { pad: pad900k } }),
+  ].join('\n') + '\n';
+  qIn.emit('data', Buffer.from(bigBatch));
+
+  // Overload errors for IDs 104 and 105 must be emitted immediately; notification must get NO reply
+  const immediateErrors = qWritten.map(w => JSON.parse(w));
+  assert.equal(immediateErrors.length, 2, `expected 2 byte-cap overload errors, got ${immediateErrors.length}`);
+  assert.deepEqual(immediateErrors.map(e => e.id), [104, 105]);
+  for (const errFrame of immediateErrors) {
+    assert.equal(errFrame.error.code, -32000);
+    assert.match(errFrame.error.message, /Server overloaded/);
+  }
+
+  // Release held requests and verify remaining 4 queued requests finish cleanly and queueBytes drops to 0
+  releaseHold();
+  qIn.emit('end');
+  await qBridge.drained;
+  assert.equal(dispatched, 12, '8 in-flight + 4 within 4 MiB byte cap = 12 dispatched');
+
+  // 2) pendingWriteBytes cap (16 MiB): backpressured output receiving 6 x ~4 MiB responses (<< 256 frames, > 16 MiB bytes)
+  const big4m = 'y'.repeat(4 * 1024 * 1024);
+  const bigClient = new UltrathinkClient({
+    baseUrl: origin,
+    apiKey: '',
+    paymentSignature: '',
+    paymentAuthorization: '',
+    fetch: async (_url, init) => {
+      const req = JSON.parse(init.body);
+      return Response.json({ jsonrpc: '2.0', id: req.id, result: { blob: big4m } });
+    },
+  });
+  const pIn = new EventEmitter();
+  pIn.pause = () => {};
+  pIn.resume = () => {};
+  const pOut = new EventEmitter();
+  const pWritten = [];
+  let pStalled = true;
+  pOut.write = (chunk) => {
+    pWritten.push(chunk);
+    return !pStalled;
+  };
+  const pErr = new PassThrough();
+  const pErrChunks = [];
+  pErr.on('data', d => pErrChunks.push(d.toString('utf8')));
+  const pBridge = startMcpStdioBridge({ client: bigClient, input: pIn, output: pOut, stderr: pErr });
+
+  // Send 6 concurrent requests whose responses are ~4 MiB each (total ~24 MiB)
+  const sixReqs = Array.from({ length: 6 }, (_, i) =>
+    JSON.stringify({ jsonrpc: '2.0', id: 200 + i, method: 'tools/call' }),
+  ).join('\n') + '\n';
+  pIn.emit('data', Buffer.from(sixReqs));
+  // Wait for all 6 async mock fetches to complete and attempt writeFrame while backpressured
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(pWritten.length, 1, 'only first 4 MiB frame written directly before drain');
+  assert.match(pErrChunks.join(''), /backpressure cap reached/, '16 MiB pendingWriteBytes overflow must shed safely');
+
+  // Drain output and verify buffered frames never exceeded 16 MiB (<= 3 buffered 4 MiB+ frames + 1 initial = <= 4 total)
+  pStalled = false;
+  pOut.emit('drain');
+  pIn.emit('end');
+  await pBridge.drained;
+  assert.ok(pWritten.length <= 4, `pendingWriteBytes cap (16 MiB) must shed frames past 16 MiB, wrote ${pWritten.length}`);
+  const bufferedBytes = pWritten.slice(1).reduce((sum, s) => sum + Buffer.byteLength(s, 'utf8'), 0);
+  assert.ok(bufferedBytes <= 16 * 1024 * 1024, `buffered pendingWrites bytes ${bufferedBytes} must be <= 16 MiB`);
+});

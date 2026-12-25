@@ -1,6 +1,6 @@
 {
   "name": "ultrathink-decision-desk",
-  "version": "1.7.4",
+  "version": "1.7.5",
   "mcpName": "io.github.ijgc1020/ultrathink-api-gateway",
   "description": "Zero-config MCP bridge, CLI & SDK for Ultrathink Agent Decision Desk (SEC XBRL/Form 4, Polymarket and Kalshi quotes, token risk indicators, registry and VAT checks, web-to-markdown, x402 Base/Solana USDC)",
   "type": "module",

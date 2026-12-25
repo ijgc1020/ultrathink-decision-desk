@@ -3,7 +3,7 @@ import { checkResponse } from './receipt.mjs';
 import { parseResultJson } from './result-json.mjs';
 import { paymentResult, readQuote, unknownPayment } from './payment.mjs';
 import { listActors } from './actors.mjs';
-import { fetchBoundedText, normalizeBaseUrl } from './http.mjs';
+import { fetchBoundedText, fetchStrict, normalizeBaseUrl, readBoundedText } from './http.mjs';
 
 export const CLIENT_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 export const DEFAULT_BASE_URL = 'https://api.eurocompliancestudio.com';
@@ -122,10 +122,12 @@ function isForbiddenHost(hostname) {
   }
   if (h === 'localhost' || h === 'metadata.google.internal' || h === 'metadata.goog' ||
       h === 'localtest.me' || h === 'lvh.me' || h === 'vcap.me' ||
+      h === 'traefik.me' || h === 'localho.st' ||
       h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.lan') ||
       h.endsWith('.internal') || h.endsWith('.arpa') || h.endsWith('.metadata.goog') ||
       h.endsWith('.nip.io') || h.endsWith('.sslip.io') || h.endsWith('.xip.io') ||
       h.endsWith('.localtest.me') || h.endsWith('.lvh.me') || h.endsWith('.vcap.me') ||
+      h.endsWith('.traefik.me') || h.endsWith('.localho.st') ||
       !h.includes('.')) {
     return true;
   }
@@ -380,6 +382,34 @@ function guardedText(text, headers) {
   return text;
 }
 
+const MAX_RETRY_AFTER_MS = 10_000;
+const MAX_BACKOFF_MS = 2000;
+const IMF_FIXDATE_RE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+const RFC850_DATE_RE = /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} GMT$/;
+const ASCTIME_DATE_RE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?: \d|\d{2}) \d{2}:\d{2}:\d{2} \d{4}$/;
+
+export function parseRetryAfterMs(headerValue, nowMs = Date.now()) {
+  if (typeof headerValue !== 'string') return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const sec = Number(trimmed);
+    return Number.isFinite(sec) ? Math.min(MAX_RETRY_AFTER_MS, Math.round(sec * 1000)) : MAX_RETRY_AFTER_MS;
+  }
+  const isAsctime = ASCTIME_DATE_RE.test(trimmed);
+  if (IMF_FIXDATE_RE.test(trimmed) || RFC850_DATE_RE.test(trimmed) || isAsctime) {
+    if (!Number.isFinite(nowMs)) return null;
+    const at = Date.parse(isAsctime ? trimmed + ' GMT' : trimmed);
+    if (!Number.isFinite(at)) return null;
+    return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, at - nowMs));
+  }
+  return null;
+}
+
+function jitteredBackoffMs(attempt) {
+  return Math.floor(Math.random() * Math.min(MAX_BACKOFF_MS, 150 * (2 ** attempt)));
+}
+
 function sleepAbortable(ms, signal) {
   if (ms <= 0 || signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
@@ -488,22 +518,25 @@ export class UltrathinkClient {
       let res, text;
       for (let attempt = 0; ; attempt++) {
         try {
-          ({ res, text } = await fetchBoundedText(this.fetchImpl, url, { headers, signal: controller.signal }));
+          res = await fetchStrict(this.fetchImpl, url, { headers, signal: controller.signal });
           if (attempt < retries && (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504)) {
-            const ra = Number(res.headers.get('retry-after'));
             const remaining = Math.max(0, deadline - Date.now());
-            const rawDelay = Number.isFinite(ra) && ra > 0 ? Math.round(ra * 1000) : 150 * (2 ** attempt);
-            if (rawDelay < remaining - 20) {
-              await sleepAbortable(rawDelay, controller.signal);
-              if (!controller.signal.aborted) continue;
+            const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'));
+            const delay = retryAfterMs !== null ? retryAfterMs : jitteredBackoffMs(attempt);
+            if (delay < remaining - 20) {
+              await res.body?.cancel?.().catch(() => {});
+              await sleepAbortable(delay, controller.signal);
+              if (controller.signal.aborted) throw new Error('Gateway request timed out.');
+              continue;
             }
           }
+          text = await readBoundedText(res);
           break;
         } catch (err) {
           if (err?.code === 'RESPONSE_TOO_LARGE' || err?.code === 'REDIRECT_BLOCKED') throw err;
           const remaining = Math.max(0, deadline - Date.now());
           if (attempt < retries && !controller.signal.aborted && remaining > 20) {
-            await sleepAbortable(Math.min(150 * (2 ** attempt), remaining), controller.signal);
+            await sleepAbortable(Math.min(jitteredBackoffMs(attempt), remaining), controller.signal);
             if (!controller.signal.aborted) continue;
           }
           throw new Error('Gateway request failed or timed out.');
@@ -736,10 +769,16 @@ export class UltrathinkClient {
     }
   }
 
-  async mcpRequest(payload) {
+  async mcpRequest(payload, options = {}) {
     const baseUrl = normalizeBaseUrl(this.baseUrl);
     const endpointUrl = mcpEndpointUrl(baseUrl, this.toolset);
     const controller = new AbortController();
+    const extSignal = options?.signal;
+    const onExtAbort = () => controller.abort();
+    if (extSignal) {
+      if (extSignal.aborted) controller.abort();
+      else extSignal.addEventListener('abort', onExtAbort, { once: true });
+    }
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
       const headers = this._headers({
@@ -778,6 +817,7 @@ export class UltrathinkClient {
       return message;
     } finally {
       clearTimeout(timer);
+      if (extSignal) extSignal.removeEventListener('abort', onExtAbort);
     }
   }
 

@@ -1,6 +1,6 @@
 /** Shared privacy-safe, redirect-blocking, byte-bounded HTTP transport helpers. */
 
-export const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
 export function normalizeBaseUrl(raw) {
   if (typeof raw !== 'string') {
@@ -31,7 +31,7 @@ function redirectError() {
 
 const UTF8_DEC = new TextDecoder('utf-8');
 
-export async function fetchBoundedText(fetchImpl, url, init = {}, maxBytes = MAX_RESPONSE_BYTES) {
+export async function fetchStrict(fetchImpl, url, init = {}) {
   const targetUrl = new URL(url).href;
   const res = await fetchImpl(targetUrl, {
     ...init,
@@ -43,6 +43,10 @@ export async function fetchBoundedText(fetchImpl, url, init = {}, maxBytes = MAX
     await res?.body?.cancel?.().catch(() => {});
     throw redirectError();
   }
+  return res;
+}
+
+export async function readBoundedText(res, maxBytes = MAX_RESPONSE_BYTES) {
   const cl = res.headers?.get?.('content-length');
   if (cl !== null && cl !== undefined && /^\d+$/.test(cl.trim()) && Number(cl) > maxBytes) {
     await res.body?.cancel?.().catch(() => {});
@@ -76,9 +80,15 @@ export async function fetchBoundedText(fetchImpl, url, init = {}, maxBytes = MAX
       merged.set(chunk, offset);
       offset += chunk.byteLength;
     }
-    return { res, text: UTF8_DEC.decode(merged) };
+    return UTF8_DEC.decode(merged);
   }
   const text = await res.text();
   if (byteLength(text) > maxBytes) throw tooLargeError();
+  return text;
+}
+
+export async function fetchBoundedText(fetchImpl, url, init = {}, maxBytes = MAX_RESPONSE_BYTES) {
+  const res = await fetchStrict(fetchImpl, url, init);
+  const text = await readBoundedText(res, maxBytes);
   return { res, text };
 }

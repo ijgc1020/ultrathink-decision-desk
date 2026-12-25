@@ -16,6 +16,43 @@ function ambiguous() {
   throw Object.assign(new Error('Ambiguous JSON field or number. Use the original gateway response.'), {code:'RESULT_INVALID'});
 }
 
+export function hasRepeatedJsonKeys(text) {
+  const objects = [];
+  const len = text.length;
+  for (let i = 0; i < len; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 123) objects.push(new Set()); // '{'
+    else if (code === 125) objects.pop(); // '}'
+    else if (code === 34) { // '"'
+      const start = i;
+      let hasEscape = false;
+      while (i + 1 < len) {
+        const ch = text.charCodeAt(++i);
+        if (ch === 34) break;
+        if (ch === 92) { hasEscape = true; i++; }
+      }
+      let next = i + 1;
+      while (next < len) {
+        const w = text.charCodeAt(next);
+        if (w !== 32 && w !== 9 && w !== 10 && w !== 13) break;
+        next++;
+      }
+      if (text.charCodeAt(next) !== 58) { i = next - 1; continue; } // ':'
+      let key;
+      try {
+        key = hasEscape ? JSON.parse(text.slice(start, i + 1)) : text.slice(start + 1, i);
+      } catch {
+        return true;
+      }
+      const keys = objects[objects.length - 1];
+      if (!keys || keys.has(key)) return true;
+      keys.add(key);
+      i = next;
+    }
+  }
+  return false;
+}
+
 // JSON.parse keeps only the last value for a repeated key. A checksum over that
 // object cannot detect what another importer might read from the same file.
 export function parseResultJson(text) {
