@@ -323,7 +323,7 @@ export declare class UltrathinkClient {
   tokenVerdict(address: string, chain?: string, opts?: { forcePaid?: boolean; paymentAuthorization?: string }): Promise<UltrathinkResponse>;
   companyComplianceDD(company: string, opts?: CompanyLookupOptions): Promise<UltrathinkResponse>;
   webExtract(url: string, opts?: { maxChars?: number; forcePaid?: boolean; paymentAuthorization?: string }): Promise<UltrathinkResponse>;
-  mcpRequest(payload: Record<string, any>): Promise<any>;
+  mcpRequest(payload: Record<string, any>, options?: { signal?: AbortSignal }): Promise<any>;
   listTools(): Promise<McpToolDefinition[]>;
   listResources(): Promise<McpResource[]>;
   readResource(uri: string): Promise<McpResourceContent[]>;

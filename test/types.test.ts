@@ -129,6 +129,7 @@ const _receipt: Promise<ResultReceipt> = verifyResult({ ok: true });
 const _csv: Promise<string> = exportTradesCsv({ ok: true });
 const _openai = createOpenAITools(client);
 const _anthropic = createAnthropicTools(client);
+const _mcpReq: Promise<any> = client.mcpRequest({ jsonrpc: '2.0', id: 1, method: 'ping' }, { signal: new AbortController().signal });
 const _bridge = () => startMcpStdioBridge({ client, toolset: 'sec,markets' });
 
 void [
@@ -136,5 +137,5 @@ void [
   _f13, _f14, _f15, _f16, _f17, _f18, _f19, _f20, _f21, _f22, _f23, _f24,
   sampleFundamentals, _toolset, _payAuth, _tickers, _dd, _ins, _pred, _tok, _comp, _web,
   _quote, _mppCheck, _mppDesc, _pr1, _pr2, _actors, _card, _tools,
-  _resources, _resource, _receipt, _csv, _openai, _anthropic, _bridge,
+  _resources, _resource, _receipt, _csv, _openai, _anthropic, _mcpReq, _bridge,
 ];
