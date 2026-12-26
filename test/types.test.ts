@@ -8,6 +8,7 @@ import {
   startMcpStdioBridge,
   verifyResult,
   type ActorDirectory,
+  type DeskAbortSignal,
   type EquityFundamentals,
   type McpServerCard,
   type McpToolDefinition,
@@ -158,8 +159,36 @@ const _receipt: Promise<ResultReceipt> = verifyResult({ ok: true });
 const _csv: Promise<string> = exportTradesCsv({ ok: true });
 const _openai = createOpenAITools(client);
 const _anthropic = createAnthropicTools(client);
-const _mcpReq: Promise<any> = client.mcpRequest({ jsonrpc: '2.0', id: 1, method: 'ping' }, { signal: new AbortController().signal });
+
+// Structural DeskAbortSignal works without ambient DOM or @types/node declarations,
+// AND accepts real DOM AbortSignal when DOM lib is enabled.
+const minimalSignal: DeskAbortSignal = { aborted: false };
+const fullSignal: DeskAbortSignal = {
+  aborted: false,
+  reason: 'cancelled',
+  addEventListener() {},
+  removeEventListener() {},
+};
+type AmbientAbortSignal = typeof globalThis extends { AbortController: new () => { signal: infer S } } ? S : DeskAbortSignal;
+declare const ambientSignal: AmbientAbortSignal;
+const _ambientAssignable: DeskAbortSignal = ambientSignal;
+
+const _ddSig: Promise<UltrathinkResponse> = client.equityDD('NVDA', { ...filters, signal: minimalSignal });
+const _insSig: Promise<UltrathinkResponse> = client.insiderTrades('NVDA', { ...filters, signal: fullSignal });
+const _predSig: Promise<UltrathinkResponse> = client.predictionEdge('bitcoin', { signal: minimalSignal });
+const _tokSig: Promise<UltrathinkResponse> = client.tokenVerdict('So11111111111111111111111111111111111111112', 'solana', { signal: minimalSignal });
+const _compSig: Promise<UltrathinkResponse> = client.companyComplianceDD('Mistral', { country: 'FR', signal: minimalSignal });
+const _webSig: Promise<UltrathinkResponse> = client.webExtract('https://example.com', { maxChars: 4000, signal: minimalSignal });
+const _quoteSig: Promise<PriceQuote> = client.quote('equity-dd', 'NVDA', { ...filters, signal: minimalSignal });
+const _quoteTokSig: Promise<PriceQuote> = client.quote('token-verdict', 'So11111111111111111111111111111111111111112', { chain: 'solana', signal: fullSignal });
+const _actorsSig: Promise<ActorDirectory> = client.listActors('sec', { signal: minimalSignal });
+const _cardSig: Promise<McpServerCard> = client.serverCard({ signal: minimalSignal });
+const _mcpReq: Promise<any> = client.mcpRequest({ jsonrpc: '2.0', id: 1, method: 'ping' }, { signal: _ambientAssignable });
 const _mcpReqNoOpts: Promise<any> = client.mcpRequest({ jsonrpc: '2.0', id: 2, method: 'ping' });
+const _toolsSig = client.listTools({ signal: minimalSignal });
+const _resourcesSig = client.listResources({ signal: minimalSignal });
+const _resourceSig = client.readResource('https://api.eurocompliancestudio.com/actors.json', { signal: minimalSignal });
+const _callSig = client.callTool('equity_due_diligence', { ticker: 'NVDA' }, { signal: minimalSignal });
 const _bridge = () => startMcpStdioBridge({ client, toolset: 'sec,markets' });
 
 void [
@@ -168,5 +197,8 @@ void [
   sampleFundamentals, _toolset, _payAuth, _tickers, _dd, _ins, _pred, _tok, _comp, _web,
   _quote, _mppCheck, _mppDesc, _mppReq, _mppOpaque, _mppSample, _toolTitle, _toolOut, _toolAnn, _toolSample,
   _pr1, _pr2, _actors, _card, _tools,
-  _resources, _resource, _receipt, _csv, _openai, _anthropic, _mcpReq, _mcpReqNoOpts, _bridge,
+  _resources, _resource, _receipt, _csv, _openai, _anthropic,
+  minimalSignal, fullSignal, _ambientAssignable,
+  _ddSig, _insSig, _predSig, _tokSig, _compSig, _webSig, _quoteSig, _quoteTokSig,
+  _actorsSig, _cardSig, _mcpReq, _mcpReqNoOpts, _toolsSig, _resourcesSig, _resourceSig, _callSig, _bridge,
 ];

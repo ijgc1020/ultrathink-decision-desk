@@ -11,12 +11,18 @@ const VALUE_FLAGS = new Set([
 const rawArgs = process.argv.slice(2);
 let asJson = false;
 let free = false;
+let missingFlagValue = null;
 const cleanArgs = [];
 for (let i = 0; i < rawArgs.length; i++) {
   const a = rawArgs[i];
   if (VALUE_FLAGS.has(a)) {
     cleanArgs.push(a);
-    if (i + 1 < rawArgs.length) cleanArgs.push(rawArgs[++i]);
+    const next = rawArgs[i + 1];
+    if (next !== undefined && !next.startsWith('--')) {
+      cleanArgs.push(rawArgs[++i]);
+    } else if (missingFlagValue === null) {
+      missingFlagValue = a;
+    }
   } else if (a === '--json') {
     asJson = true;
   } else if (a === '--free') {
@@ -277,6 +283,7 @@ const options = free || ['bench', 'quote', 'actors'].includes(cmd)
 async function run() {
   if (!cmd || cmd === 'mcp' || cmd === '--toolset' || cmd.startsWith('--toolset=')) {
     if (asJson) throw new Error('The stdio MCP bridge speaks JSON-RPC directly; remove --json or specify a subcommand.');
+    if (missingFlagValue) throw new Error('Provide one value for ' + missingFlagValue + '.');
     const mcpArgs = cmd === 'mcp' ? cleanArgs.slice(1) : cleanArgs;
     const mcpOptions = parseMcpArgs(mcpArgs, 'Usage: mcp [--toolset NAME] [--free]');
     const bridge = startMcpStdioBridge({ ...options, ...mcpOptions });
@@ -287,17 +294,21 @@ async function run() {
     printHelp();
     return;
   }
-  if (cmd === '--version' || cmd === '-v') {
-    if (cleanArgs.length > 1) throw new Error('Usage: --version [--json]');
-    console.log(asJson ? JSON.stringify({ version: CLIENT_VERSION }) : CLIENT_VERSION);
-    return;
-  }
   if (cmd === 'trades-csv') {
     if (asJson) throw new Error('trades-csv writes CSV only. Remove --json from this command.');
+    if (missingFlagValue) throw new Error('Provide one value for ' + missingFlagValue + '.');
     const table = await tradesTable(await readStdin());
     if (table.partial) console.error('Warning: partial filing coverage. Some filings were unavailable.');
     if (!table.rows) console.error('No transactions returned for this selection. Wrote the CSV header only.');
     process.stdout.write(table.csv);
+    return;
+  }
+  if (missingFlagValue) {
+    throw new Error('Provide one value for ' + missingFlagValue + '.');
+  }
+  if (cmd === '--version' || cmd === '-v') {
+    if (cleanArgs.length > 1) throw new Error('Usage: --version [--json]');
+    console.log(asJson ? JSON.stringify({ version: CLIENT_VERSION }) : CLIENT_VERSION);
     return;
   }
   if (cmd === 'verify') {

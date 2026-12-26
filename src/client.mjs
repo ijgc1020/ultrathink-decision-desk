@@ -3,7 +3,7 @@ import { checkResponse } from './receipt.mjs';
 import { parseResultJson } from './result-json.mjs';
 import { isValidBase64UrlToken, paymentResult, readQuote, unknownPayment } from './payment.mjs';
 import { listActors } from './actors.mjs';
-import { fetchBoundedText, fetchStrict, normalizeBaseUrl, readBoundedText } from './http.mjs';
+import { abortError, createAbortScope, fetchBoundedText, fetchStrict, normalizeBaseUrl, raceWithSignal, readBoundedText, validateAbortSignal } from './http.mjs';
 
 export const CLIENT_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 export const DEFAULT_BASE_URL = 'https://api.eurocompliancestudio.com';
@@ -106,7 +106,9 @@ function isForbiddenHost(hostname) {
     if ((g[0] & 0xff00) === 0xff00) return true; // multicast
     if (prefixZero(6)) return true; // ::/96 deprecated IPv4-compatible / loopback
     if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true; // discard 100::/64
-    if (g[0] === 0x2001 && (g[1] === 0x0000 || g[1] === 0x0db8 || g[1] === 0x0002 || (g[1] & 0xfff0) === 0x0010 || (g[1] & 0xfff0) === 0x0020)) return true; // Teredo, doc 2001:db8::/32, benchmark 2001:2::/48, ORCHID
+    if (g[0] === 0x2001 && ((g[1] & 0xfe00) === 0x0000 || g[1] === 0x0db8)) return true; // IETF Protocol Assignments 2001::/23 (incl. Teredo, benchmark, ORCHID) & doc 2001:db8::/32
+    if (g[0] === 0x3fff && (g[1] & 0xf000) === 0x0000) return true; // RFC 9637 documentation 3fff::/20
+    if (g[0] === 0x5f00) return true; // RFC 9602 SRv6 SIDs 5f00::/16
     if (prefixZero(5) && g[5] === 0xffff) {
       return isForbiddenIPv4(g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff);
     }
@@ -124,13 +126,13 @@ function isForbiddenHost(hostname) {
   }
   if (h === 'localhost' || h === 'metadata.google.internal' || h === 'metadata.goog' || h === 'metadata.azure.com' ||
       h === 'localtest.me' || h === 'lvh.me' || h === 'vcap.me' ||
-      h === 'traefik.me' || h === 'localho.st' ||
+      h === 'traefik.me' || h === 'localho.st' || h === 'rbndr.us' ||
       h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.lan') ||
       h.endsWith('.internal') || h.endsWith('.intranet') || h.endsWith('.corp') ||
       h.endsWith('.arpa') || h.endsWith('.metadata.goog') ||
       h.endsWith('.nip.io') || h.endsWith('.sslip.io') || h.endsWith('.xip.io') ||
       h.endsWith('.localtest.me') || h.endsWith('.lvh.me') || h.endsWith('.vcap.me') ||
-      h.endsWith('.traefik.me') || h.endsWith('.localho.st') ||
+      h.endsWith('.traefik.me') || h.endsWith('.localho.st') || h.endsWith('.rbndr.us') ||
       !h.includes('.')) {
     return true;
   }
@@ -216,6 +218,19 @@ function mcpEndpointUrl(baseUrl, rawToolset) {
   if (!toolset || toolset === 'all') return baseUrl + '/mcp';
   if (!toolset.includes(',')) return baseUrl + '/mcp/' + toolset;
   return baseUrl + '/mcp?toolset=' + toolset;
+}
+
+export function isJsonRpcResponseFrame(msg) {
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return false;
+  if (msg.jsonrpc !== '2.0' || Object.hasOwn(msg, 'method')) return false;
+  const hasResult = Object.hasOwn(msg, 'result');
+  const hasError = Object.hasOwn(msg, 'error');
+  if (hasResult === hasError) return false;
+  if (hasError && (!msg.error || typeof msg.error !== 'object' || Array.isArray(msg.error) ||
+      !Number.isInteger(msg.error.code) || typeof msg.error.message !== 'string')) {
+    return false;
+  }
+  return typeof msg.id === 'string' || Number.isSafeInteger(msg.id) || (hasError && msg.id === null);
 }
 
 function parseSseJsonRpc(text, expectedId) {
@@ -417,13 +432,21 @@ export function parseRetryAfterMs(headerValue, nowMs = Date.now()) {
   if ((m = IMF_FIXDATE_RE.exec(trimmed))) {
     at = parseStrictUtcCalendar(Number(m[3]), HTTP_MONTHS[m[2]], Number(m[1]), Number(m[4]), Number(m[5]), Number(m[6]));
   } else if ((m = RFC850_DATE_RE.exec(trimmed))) {
-    // RFC 9110 §5.6.7: interpret 2-digit year within a sliding 50-year window around current year.
-    const nowYear = new Date(nowMs).getUTCFullYear();
+    // RFC 9110 §5.6.7: interpret 2-digit year as past if timestamp would be > 50 years in the future.
+    const nowDate = new Date(nowMs);
+    const nowYear = nowDate.getUTCFullYear();
     const century = Math.floor(nowYear / 100) * 100;
     let year = century + Number(m[3]);
-    if (year > nowYear + 50) year -= 100;
-    else if (year <= nowYear - 50) year += 100;
-    at = parseStrictUtcCalendar(year, HTTP_MONTHS[m[2]], Number(m[1]), Number(m[4]), Number(m[5]), Number(m[6]));
+    const monthIdx = HTTP_MONTHS[m[2]];
+    const day = Number(m[1]), hh = Number(m[4]), mm = Number(m[5]), ss = Number(m[6]);
+    const cmpTuple = (a, b) => {
+      for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] - b[i];
+      return 0;
+    };
+    const nowTail = [nowDate.getUTCMonth(), nowDate.getUTCDate(), nowDate.getUTCHours(), nowDate.getUTCMinutes(), nowDate.getUTCSeconds()];
+    if (cmpTuple([year, monthIdx, day, hh, mm, ss], [nowYear + 50, ...nowTail]) > 0) year -= 100;
+    else if (cmpTuple([year, monthIdx, day, hh, mm, ss], [nowYear - 50, ...nowTail]) <= 0) year += 100;
+    at = parseStrictUtcCalendar(year, monthIdx, day, hh, mm, ss);
   } else if ((m = ASCTIME_DATE_RE.exec(trimmed))) {
     at = parseStrictUtcCalendar(Number(m[7]), HTTP_MONTHS[m[1]], Number(m[2] ?? m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
   }
@@ -524,18 +547,20 @@ export class UltrathinkClient {
   }
 
   async _get(path, params = {}, extraHeaders = {}, requestOptions = {}) {
+    const reqOpts = normalizeOptionsObject(requestOptions, 'Provide request options as an object.');
+    const extSignal = validateAbortSignal(reqOpts.signal);
     const baseUrl = normalizeBaseUrl(this.baseUrl);
+    if (extSignal?.aborted) throw abortError('Gateway request aborted.');
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(params ?? {})) {
       if (v !== undefined && v !== null && String(v) !== '') qs.set(k, String(v));
     }
     const url = `${baseUrl}${path}${qs.toString() ? `?${qs.toString()}` : ''}`;
-    const headers = this._headers(extraHeaders, path.startsWith('/v1/x402/'), baseUrl, requestOptions.paymentAuthorization ?? '');
+    const headers = this._headers(extraHeaders, path.startsWith('/v1/x402/'), baseUrl, reqOpts.paymentAuthorization ?? '');
     const signature = headers['payment-signature'];
     const paymentAuth = headers['authorization'];
     const paid = Boolean(signature || paymentAuth);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const scope = createAbortScope(this.timeoutMs, extSignal);
     const deadline = Date.now() + this.timeoutMs;
     const retries = paid ? 0 : this.maxRetries;
     const t0 = performance.now();
@@ -543,15 +568,17 @@ export class UltrathinkClient {
       let res, text;
       for (let attempt = 0; ; attempt++) {
         try {
-          res = await fetchStrict(this.fetchImpl, url, { headers, signal: controller.signal });
+          res = await fetchStrict(this.fetchImpl, url, { headers, signal: scope.signal });
           if (attempt < retries && (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504)) {
             const remaining = Math.max(0, deadline - Date.now());
             const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'));
             const delay = retryAfterMs !== null ? retryAfterMs : jitteredBackoffMs(attempt);
             if (delay < remaining - 20) {
               await res.body?.cancel?.().catch(() => {});
-              await sleepAbortable(delay, controller.signal);
-              if (controller.signal.aborted) throw new Error('Gateway request timed out.');
+              await sleepAbortable(delay, scope.signal);
+              if (scope.signal.aborted) {
+                throw extSignal?.aborted ? abortError('Gateway request aborted.') : new Error('Gateway request timed out.');
+              }
               continue;
             }
           }
@@ -559,10 +586,12 @@ export class UltrathinkClient {
           break;
         } catch (err) {
           if (err?.code === 'RESPONSE_TOO_LARGE' || err?.code === 'REDIRECT_BLOCKED') throw err;
+          if (extSignal?.aborted) throw abortError('Gateway request aborted.');
           const remaining = Math.max(0, deadline - Date.now());
-          if (attempt < retries && !controller.signal.aborted && remaining > 20) {
-            await sleepAbortable(Math.min(jitteredBackoffMs(attempt), remaining), controller.signal);
-            if (!controller.signal.aborted) continue;
+          if (attempt < retries && !scope.signal.aborted && remaining > 20) {
+            await sleepAbortable(Math.min(jitteredBackoffMs(attempt), remaining), scope.signal);
+            if (extSignal?.aborted) throw abortError('Gateway request aborted.');
+            if (!scope.signal.aborted) continue;
           }
           throw new Error('Gateway request failed or timed out.');
         }
@@ -605,18 +634,20 @@ export class UltrathinkClient {
       if (paid) throw Object.assign(new Error(unknownPayment().message), { code: 'SETTLEMENT_UNKNOWN' });
       throw err;
     } finally {
-      clearTimeout(timer);
+      scope.cleanup();
     }
   }
 
-  listActors(query = '') {
-    return listActors(this, query, this.#actorsCache);
+  listActors(query = '', options = {}) {
+    return listActors(this, query, this.#actorsCache, options);
   }
 
   async quote(product, value, options = {}) {
     const opts = normalizeOptionsObject(options, 'Unsupported quote option. Choose fields for the requested product.');
+    const { signal, ...productOpts } = opts;
+    validateAbortSignal(signal);
     const allowed = quoteFields.get(product);
-    if (Object.keys(opts).some(k => allowed ? !allowed.includes(k) : !secKeys.has(k) || k === 'forcePaid')) {
+    if (Object.keys(productOpts).some(k => allowed ? !allowed.includes(k) : !secKeys.has(k) || k === 'forcePaid')) {
       throw new TypeError('Unsupported quote option. Choose fields for the requested product.');
     }
     const baseUrl = normalizeBaseUrl(this.baseUrl);
@@ -625,13 +656,13 @@ export class UltrathinkClient {
       baseUrl, fetch: this.fetchImpl, timeoutMs: this.timeoutMs,
       apiKey: '', paymentSignature: '', paymentAuthorization: '', userAgent: this.userAgent, maxRetries: 0,
     });
-    const full = { ...opts, forcePaid: true };
+    const full = { ...productOpts, forcePaid: true, ...(signal !== undefined ? { signal } : {}) };
     let reply;
     switch (product) {
       case 'equity-dd': reply = await visitor.equityDD(value, full); break;
       case 'insider-trades': reply = await visitor.insiderTrades(value, full); break;
       case 'prediction-edge': reply = await visitor.predictionEdge(value, full); break;
-      case 'token-verdict': reply = await visitor.tokenVerdict(value, opts.chain, full); break;
+      case 'token-verdict': reply = await visitor.tokenVerdict(value, productOpts.chain, full); break;
       case 'company-compliance-dd': reply = await visitor.companyComplianceDD(value, full); break;
       case 'web-extract': reply = await visitor.webExtract(value, full); break;
       default: throw new TypeError('Unknown quote product. Use a published x402 endpoint name.');
@@ -653,25 +684,28 @@ export class UltrathinkClient {
 
   async equityDD(ticker, options = {}) {
     const opts = normalizeOptionsObject(options, 'Use only limit, formType and transactionType as SEC filters.');
-    const { paymentAuthorization, ...secOpts } = opts;
+    const { paymentAuthorization, signal, ...secOpts } = opts;
+    validateAbortSignal(signal);
     const callAuth = normalizePaymentAuthorization(paymentAuthorization);
     const params = secParams(ticker, secOpts, 8);
     const path = !opts.forcePaid && !callAuth && this._preferDemo(DEMO_ALLOWLISTS.tickers.has(params.ticker.replace(/-USD$/, '')))
       ? '/v1/demo/equity-dd'
       : '/v1/x402/equity-dd';
-    return this._get(path, params, {}, { paymentAuthorization: callAuth });
+    return this._get(path, params, {}, { paymentAuthorization: callAuth, signal });
   }
 
   async insiderTrades(ticker, options = {}) {
     const opts = normalizeOptionsObject(options, 'Use only limit, formType and transactionType as SEC filters.');
-    const { paymentAuthorization, ...secOpts } = opts;
+    const { paymentAuthorization, signal, ...secOpts } = opts;
+    validateAbortSignal(signal);
     const callAuth = normalizePaymentAuthorization(paymentAuthorization);
-    return this._get('/v1/x402/insider-trades', secParams(ticker, secOpts, 10), {}, { paymentAuthorization: callAuth });
+    return this._get('/v1/x402/insider-trades', secParams(ticker, secOpts, 10), {}, { paymentAuthorization: callAuth, signal });
   }
 
   async predictionEdge(query = '', options = {}) {
     const opts = normalizeOptionsObject(options, 'Provide prediction options as an object.');
-    const { slug, marketId, market_id, forcePaid = false, paymentAuthorization } = opts;
+    const { slug, marketId, market_id, forcePaid = false, paymentAuthorization, signal } = opts;
+    validateAbortSignal(signal);
     const callAuth = normalizePaymentAuthorization(paymentAuthorization);
     if (marketId !== undefined && market_id !== undefined) {
       throw new TypeError('Supply marketId once, using a single spelling.');
@@ -695,11 +729,12 @@ export class UltrathinkClient {
     if (q) params.q = q;
     if (cleanSlug) params.slug = cleanSlug;
     if (cleanMarketId) params.market_id = cleanMarketId;
-    return this._get(path, params, {}, { paymentAuthorization: callAuth });
+    return this._get(path, params, {}, { paymentAuthorization: callAuth, signal });
   }
 
   async tokenVerdict(address, chain = '', options = {}) {
-    const { forcePaid = false, paymentAuthorization } = normalizeOptionsObject(options, 'Provide token options as an object.');
+    const { forcePaid = false, paymentAuthorization, signal } = normalizeOptionsObject(options, 'Provide token options as an object.');
+    validateAbortSignal(signal);
     const callAuth = normalizePaymentAuthorization(paymentAuthorization);
     const addr = requiredText(address, 'token address');
     const evm = addr.startsWith('0x');
@@ -713,12 +748,13 @@ export class UltrathinkClient {
     const path = !forcePaid && !callAuth && this._preferDemo(allowed)
       ? '/v1/demo/token-verdict'
       : '/v1/x402/token-verdict';
-    return this._get(path, { address: addr, chain: resolvedChain }, {}, { paymentAuthorization: callAuth });
+    return this._get(path, { address: addr, chain: resolvedChain }, {}, { paymentAuthorization: callAuth, signal });
   }
 
   async companyComplianceDD(company, options = {}) {
     const opts = normalizeOptionsObject(options, 'Provide company lookup options as an object.');
-    const { country = '', domain = '', forcePaid = false, paymentAuthorization } = opts;
+    const { country = '', domain = '', forcePaid = false, paymentAuthorization, signal } = opts;
+    validateAbortSignal(signal);
     const callAuth = normalizePaymentAuthorization(paymentAuthorization);
     if (company !== undefined && company !== null && typeof company !== 'string') {
       throw new TypeError('Provide the company name as text.');
@@ -745,11 +781,12 @@ export class UltrathinkClient {
     const path = !forcePaid && !callAuth && this._preferDemo(allowed)
       ? '/v1/demo/company-compliance-dd'
       : '/v1/x402/company-compliance-dd';
-    return this._get(path, { company: c, country: cc, ...vat, domain: site }, {}, { paymentAuthorization: callAuth });
+    return this._get(path, { company: c, country: cc, ...vat, domain: site }, {}, { paymentAuthorization: callAuth, signal });
   }
 
   async webExtract(url, options = {}) {
-    const { maxChars = 12000, forcePaid = false, paymentAuthorization } = normalizeOptionsObject(options, 'Provide web extract options as an object.');
+    const { maxChars = 12000, forcePaid = false, paymentAuthorization, signal } = normalizeOptionsObject(options, 'Provide web extract options as an object.');
+    validateAbortSignal(signal);
     const callAuth = normalizePaymentAuthorization(paymentAuthorization);
     const u = safeSite(url);
     if (!Number.isInteger(maxChars) || maxChars < 500 || maxChars > 50000) {
@@ -758,25 +795,28 @@ export class UltrathinkClient {
     const path = !forcePaid && !callAuth && this._preferDemo(maxChars <= 12000 && isDemoWebUrl(u))
       ? '/v1/demo/web-extract'
       : '/v1/x402/web-extract';
-    return this._get(path, { url: u, max_chars: maxChars }, {}, { paymentAuthorization: callAuth });
+    return this._get(path, { url: u, max_chars: maxChars }, {}, { paymentAuthorization: callAuth, signal });
   }
 
-  async serverCard() {
+  async serverCard(options = {}) {
+    const opts = normalizeOptionsObject(options, 'Provide serverCard options as an object.');
+    const extSignal = validateAbortSignal(opts.signal);
     const baseUrl = normalizeBaseUrl(this.baseUrl);
     const userAgent = requiredText(this.userAgent, 'userAgent');
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    if (extSignal?.aborted) throw abortError('MCP server card request aborted.');
+    const scope = createAbortScope(this.timeoutMs, extSignal);
     try {
       let res, text;
       try {
         ({ res, text } = await fetchBoundedText(this.fetchImpl, baseUrl + '/.well-known/mcp/server-card.json', {
           method: 'GET',
           headers: { accept: 'application/json', 'user-agent': userAgent },
-          signal: controller.signal,
+          signal: scope.signal,
         }));
       } catch (err) {
         if (err?.code === 'RESPONSE_TOO_LARGE') throw new Error('MCP server card exceeded maximum size limit.');
         if (err?.code === 'REDIRECT_BLOCKED') throw new Error('MCP server card redirect blocked.');
+        if (extSignal?.aborted) throw abortError('MCP server card request aborted.');
         throw new Error('MCP server card request failed or timed out.');
       }
       if (!res.ok || res.status !== 200 || res.headers.get('content-range')) {
@@ -790,21 +830,17 @@ export class UltrathinkClient {
       }
       return card;
     } finally {
-      clearTimeout(timer);
+      scope.cleanup();
     }
   }
 
   async mcpRequest(payload, options = {}) {
+    const opts = normalizeOptionsObject(options, 'Provide MCP request options as an object.');
+    const extSignal = validateAbortSignal(opts.signal);
     const baseUrl = normalizeBaseUrl(this.baseUrl);
     const endpointUrl = mcpEndpointUrl(baseUrl, this.toolset);
-    const controller = new AbortController();
-    const extSignal = options?.signal;
-    const onExtAbort = () => controller.abort();
-    if (extSignal) {
-      if (extSignal.aborted) controller.abort();
-      else extSignal.addEventListener('abort', onExtAbort, { once: true });
-    }
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    if (extSignal?.aborted) throw abortError('MCP request aborted.');
+    const scope = createAbortScope(this.timeoutMs, extSignal);
     try {
       const headers = this._headers({
         accept: 'application/json, text/event-stream',
@@ -814,17 +850,19 @@ export class UltrathinkClient {
       let res, text;
       try {
         ({ res, text } = await fetchBoundedText(this.fetchImpl, endpointUrl, {
-          method: 'POST', headers, body: JSON.stringify(payload), signal: controller.signal,
+          method: 'POST', headers, body: JSON.stringify(payload), signal: scope.signal,
         }));
       } catch (err) {
         if (err?.code === 'RESPONSE_TOO_LARGE') throw new Error('MCP response exceeded maximum size limit.');
         if (err?.code === 'REDIRECT_BLOCKED') throw new Error('MCP redirect blocked.');
+        if (extSignal?.aborted) throw abortError('MCP request aborted.');
         throw new Error('MCP request failed or timed out.');
       }
       text = guardedText(text, headers);
       if (!res.ok) throw new Error('MCP request failed with HTTP ' + res.status + '.');
       if (res.status === 206 || res.headers.get('content-range')) throw new Error('MCP response was incomplete.');
-      if (!text.trim() && payload?.id === undefined) return null;
+      const isClientResponse = isJsonRpcResponseFrame(payload);
+      if (!text.trim() && (payload?.id === undefined || (res.status === 202 && isClientResponse))) return null;
       const contentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
       let message;
       if (contentType === 'text/event-stream') {
@@ -841,12 +879,14 @@ export class UltrathinkClient {
       }
       return message;
     } finally {
-      clearTimeout(timer);
-      if (extSignal) extSignal.removeEventListener('abort', onExtAbort);
+      scope.cleanup();
     }
   }
 
-  async listTools() {
+  async listTools(options = {}) {
+    const opts = normalizeOptionsObject(options, 'Provide listTools options as an object.');
+    const extSignal = validateAbortSignal(opts.signal);
+    if (extSignal?.aborted) throw abortError('MCP request aborted.');
     const ttl = this.toolsCacheTtlMs;
     if (ttl > 0) {
       const baseUrl = normalizeBaseUrl(this.baseUrl);
@@ -861,16 +901,25 @@ export class UltrathinkClient {
       }
       const pending = this.#toolsCache.inFlight;
       if (pending && pending.endpointUrl === endpointUrl && pending.apiKey === apiKey && pending.fetchImpl === this.fetchImpl) {
-        return structuredClone(await pending.promise);
+        return structuredClone(await raceWithSignal(pending.promise, extSignal, 'MCP request aborted.'));
       }
-      const run = (async () => {
-        const resp = await this.mcpRequest({ jsonrpc: '2.0', id: ++this.#rpcSeq, method: 'tools/list', params: {} });
+      const fetchTools = async (sig) => {
+        const resp = await this.mcpRequest(
+          { jsonrpc: '2.0', id: ++this.#rpcSeq, method: 'tools/list', params: {} },
+          sig ? { signal: sig } : {},
+        );
         if (!Array.isArray(resp?.result?.tools) ||
             resp.result.tools.some(tool => typeof tool?.name !== 'string' || !tool.name.trim())) {
           throw new Error('MCP tool discovery failed.');
         }
         return resp.result.tools;
-      })();
+      };
+      if (extSignal) {
+        const tools = await fetchTools(extSignal);
+        this.#toolsCache.entry = { endpointUrl, apiKey, fetchImpl: this.fetchImpl, expMs: Date.now() + ttl, tools };
+        return structuredClone(tools);
+      }
+      const run = fetchTools(null);
       const task = { endpointUrl, apiKey, fetchImpl: this.fetchImpl, promise: run };
       this.#toolsCache.inFlight = task;
       try {
@@ -881,7 +930,10 @@ export class UltrathinkClient {
         if (this.#toolsCache.inFlight === task) this.#toolsCache.inFlight = null;
       }
     }
-    const resp = await this.mcpRequest({ jsonrpc: '2.0', id: ++this.#rpcSeq, method: 'tools/list', params: {} });
+    const resp = await this.mcpRequest(
+      { jsonrpc: '2.0', id: ++this.#rpcSeq, method: 'tools/list', params: {} },
+      extSignal ? { signal: extSignal } : {},
+    );
     if (!Array.isArray(resp?.result?.tools) ||
         resp.result.tools.some(tool => typeof tool?.name !== 'string' || !tool.name.trim())) {
       throw new Error('MCP tool discovery failed.');
@@ -889,8 +941,13 @@ export class UltrathinkClient {
     return resp.result.tools;
   }
 
-  async listResources() {
-    const resp = await this.mcpRequest({ jsonrpc: '2.0', id: ++this.#rpcSeq, method: 'resources/list', params: {} });
+  async listResources(options = {}) {
+    const opts = normalizeOptionsObject(options, 'Provide listResources options as an object.');
+    const extSignal = validateAbortSignal(opts.signal);
+    const resp = await this.mcpRequest(
+      { jsonrpc: '2.0', id: ++this.#rpcSeq, method: 'resources/list', params: {} },
+      extSignal ? { signal: extSignal } : {},
+    );
     if (!Array.isArray(resp?.result?.resources) ||
         resp.result.resources.some(r => !r || typeof r !== 'object' || typeof r.uri !== 'string' || !r.uri.trim())) {
       throw new Error('MCP resource discovery failed.');
@@ -898,9 +955,14 @@ export class UltrathinkClient {
     return resp.result.resources;
   }
 
-  async readResource(uri) {
+  async readResource(uri, options = {}) {
     const target = requiredText(uri, 'MCP resource URI');
-    const resp = await this.mcpRequest({ jsonrpc: '2.0', id: ++this.#rpcSeq, method: 'resources/read', params: { uri: target } });
+    const opts = normalizeOptionsObject(options, 'Provide readResource options as an object.');
+    const extSignal = validateAbortSignal(opts.signal);
+    const resp = await this.mcpRequest(
+      { jsonrpc: '2.0', id: ++this.#rpcSeq, method: 'resources/read', params: { uri: target } },
+      extSignal ? { signal: extSignal } : {},
+    );
     if (!Array.isArray(resp?.result?.contents) ||
         resp.result.contents.some(c => !c || typeof c !== 'object' || typeof c.uri !== 'string' || !c.uri.trim() ||
           (typeof c.text !== 'string' && typeof c.blob !== 'string'))) {
@@ -909,15 +971,17 @@ export class UltrathinkClient {
     return resp.result.contents;
   }
 
-  async callTool(name, args = {}) {
+  async callTool(name, args = {}, options = {}) {
     const toolName = requiredText(name, 'MCP tool name');
     const toolArgs = normalizeOptionsObject(args, 'Provide MCP tool arguments as an object.');
+    const opts = normalizeOptionsObject(options, 'Provide callTool options as an object.');
+    const extSignal = validateAbortSignal(opts.signal);
     return this.mcpRequest({
       jsonrpc: '2.0',
       id: ++this.#rpcSeq,
       method: 'tools/call',
       params: { name: toolName, arguments: toolArgs },
-    });
+    }, extSignal ? { signal: extSignal } : {});
   }
 }
 
@@ -1013,11 +1077,11 @@ function createToolExecutor(client) {
     const a = normalizeOptionsObject(args, 'Provide tool arguments as an object.');
     switch (name) {
       case 'equity_due_diligence': {
-        const { ticker, forcePaid: _ignored, paymentAuthorization: _ignoredAuth, ...filters } = a;
+        const { ticker, forcePaid: _ignored, paymentAuthorization: _ignoredAuth, signal: _ignoredSignal, ...filters } = a;
         return client.equityDD(ticker, filters);
       }
       case 'insider_trades': {
-        const { ticker, forcePaid: _ignored, paymentAuthorization: _ignoredAuth, ...filters } = a;
+        const { ticker, forcePaid: _ignored, paymentAuthorization: _ignoredAuth, signal: _ignoredSignal, ...filters } = a;
         return client.insiderTrades(ticker, filters);
       }
       case 'prediction_market_edge': {

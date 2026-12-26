@@ -961,9 +961,8 @@ test('Omega v3: MCP bridge detaches output/stderr listeners on normal EOF, abort
   await assert.rejects(() => c.webExtract('https://app.localho.st/'), TypeError);
 });
 
-test('v1.7.6: MCP bridge enforces 4 MiB queueBytes cap (-32000 Server overloaded) and 16 MiB pendingWriteBytes cap; userAgent is 1.7.6', async () => {
-  assert.equal(pkg.version, '1.7.6');
-  assert.equal(new UltrathinkClient({ baseUrl: origin, apiKey: '', paymentSignature: '' }).userAgent, 'ultrathink-decision-desk/1.7.6');
+test('v1.7.6: MCP bridge enforces 4 MiB queueBytes cap (-32000 Server overloaded) and 16 MiB pendingWriteBytes cap; userAgent matches pkg.version', async () => {
+  assert.equal(new UltrathinkClient({ baseUrl: origin, apiKey: '', paymentSignature: '' }).userAgent, 'ultrathink-decision-desk/' + pkg.version);
 
   // 1) queueBytes cap (4 MiB): 8 slow in-flight requests + 6 x ~900 KiB queued requests (< 128 count, > 4 MiB bytes)
   let releaseHold;
@@ -1067,4 +1066,140 @@ test('v1.7.6: MCP bridge enforces 4 MiB queueBytes cap (-32000 Server overloaded
   assert.ok(pWritten.length <= 4, `pendingWriteBytes cap (16 MiB) must shed frames past 16 MiB, wrote ${pWritten.length}`);
   const bufferedBytes = pWritten.slice(1).reduce((sum, s) => sum + Buffer.byteLength(s, 'utf8'), 0);
   assert.ok(bufferedBytes <= 16 * 1024 * 1024, `buffered pendingWrites bytes ${bufferedBytes} must be <= 16 MiB`);
+});
+
+test('v1.7.7: HTTP 202 JSON-RPC client responses (client + bridge), CLI missing-value --json output, enumerable CLI x402 JSON, and version 1.7.7', async () => {
+  assert.equal(pkg.version, '1.7.7');
+  assert.equal(new UltrathinkClient({ baseUrl: origin, apiKey: '', paymentSignature: '' }).userAgent, 'ultrathink-decision-desk/1.7.7');
+
+  // 1) Bug #7: client.mcpRequest accepts HTTP 202 empty body for valid JSON-RPC client responses & notifications, still rejects 202 empty for requests and 200 empty for responses
+  const forwarded = [];
+  const respClient = new UltrathinkClient({
+    baseUrl: origin,
+    apiKey: '',
+    paymentSignature: '',
+    paymentAuthorization: '',
+    fetch: async (_url, init) => {
+      const msg = JSON.parse(init.body);
+      forwarded.push(msg);
+      if ('result' in msg || 'error' in msg || msg.id === undefined) {
+        return new Response('', { status: 202 });
+      }
+      return Response.json({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'ok' }] } });
+    },
+  });
+  assert.equal(await respClient.mcpRequest({ jsonrpc: '2.0', id: 99, result: { roots: [] } }), null);
+  assert.equal(await respClient.mcpRequest({ jsonrpc: '2.0', id: 's-1', error: { code: -32601, message: 'Method not found' } }), null);
+  assert.equal(await respClient.mcpRequest({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }), null);
+  assert.equal(await respClient.mcpRequest({ jsonrpc: '2.0', method: 'notifications/initialized' }), null);
+
+  // HTTP 202 empty body for a JSON-RPC REQUEST (with method & id) MUST still reject
+  const bad202ReqClient = new UltrathinkClient({
+    baseUrl: origin, apiKey: '', paymentSignature: '', paymentAuthorization: '',
+    fetch: async () => new Response('', { status: 202 }),
+  });
+  await assert.rejects(
+    () => bad202ReqClient.mcpRequest({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    /empty or invalid JSON/,
+  );
+
+  // HTTP 200 empty body for a client response MUST still reject (only 202 Accepted)
+  const bad200RespClient = new UltrathinkClient({
+    baseUrl: origin, apiKey: '', paymentSignature: '', paymentAuthorization: '',
+    fetch: async () => new Response('', { status: 200 }),
+  });
+  await assert.rejects(
+    () => bad200RespClient.mcpRequest({ jsonrpc: '2.0', id: 99, result: {} }),
+    /empty or invalid JSON/,
+  );
+
+  // 2) Bug #7: startMcpStdioBridge forwards valid JSON-RPC client responses without emitting -32600, and still rejects invalid frames
+  const bIn = new PassThrough();
+  const bOut = new PassThrough();
+  const bErr = new PassThrough();
+  const outChunks = [];
+  const errChunks = [];
+  bOut.on('data', d => outChunks.push(d.toString('utf8')));
+  bErr.on('data', d => errChunks.push(d.toString('utf8')));
+  const bridgeForwarded = [];
+  const bClient = new UltrathinkClient({
+    baseUrl: origin,
+    apiKey: '',
+    paymentSignature: '',
+    paymentAuthorization: '',
+    fetch: async (_url, init) => {
+      const msg = JSON.parse(init.body);
+      bridgeForwarded.push(msg);
+      if ('result' in msg || 'error' in msg) return new Response('', { status: 202 });
+      return Response.json({ jsonrpc: '2.0', id: msg.id, result: { ok: true } });
+    },
+  });
+  const br = startMcpStdioBridge({ client: bClient, input: bIn, output: bOut, stderr: bErr });
+  bIn.write(JSON.stringify({ jsonrpc: '2.0', id: 501, result: { roots: [] } }) + '\n');
+  bIn.write(JSON.stringify({ jsonrpc: '2.0', id: 's-2', error: { code: -32601, message: 'Method not found' } }) + '\n');
+  // Malformed frames must still get -32600
+  bIn.write(JSON.stringify({ jsonrpc: '2.0', id: 502 }) + '\n');
+  bIn.write(JSON.stringify({ jsonrpc: '2.0', id: 503, result: {}, error: { code: -1, message: 'both' } }) + '\n');
+  bIn.write(JSON.stringify({ jsonrpc: '2.0', id: 504, method: 'ping', result: {} }) + '\n');
+  bIn.write(JSON.stringify({ jsonrpc: '2.0', id: null, result: {} }) + '\n');
+  // Valid request after client responses still succeeds
+  bIn.write(JSON.stringify({ jsonrpc: '2.0', id: 505, method: 'tools/list' }) + '\n');
+  bIn.end();
+  await br.drained;
+
+  assert.equal(errChunks.join(''), '', 'Valid client responses returning HTTP 202 must produce zero stderr errors');
+  assert.equal(bridgeForwarded.length, 3, '2 client responses + 1 tools/list request should reach upstream');
+  assert.deepEqual(bridgeForwarded.map(m => m.id), [501, 's-2', 505]);
+  const outFrames = outChunks.join('').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(outFrames.length, 5, '4 malformed frames (-32600) + 1 tools/list reply (505)');
+  assert.equal(outFrames.filter(f => f.error?.code === -32600).length, 4);
+  assert.ok(outFrames.some(f => f.id === 505 && f.result?.ok === true));
+
+  // 3) Bug #9: CLI missing-value flags adjacent to --json still emit valid JSON { ok: false, ... }
+  for (const args of [
+    ['equity', 'NVDA', '--limit', '--json'],
+    ['equity', 'NVDA', '--form-type', '--json', '4'],
+    ['equity', 'NVDA', '--limit', '--form-type', '4', '--json'],
+    ['compliance', 'Mistral', '--domain', '--json'],
+    ['prediction', '--slug', '--json'],
+    ['web', 'https://example.com', '--max-chars', '--json'],
+    ['tools', '--toolset', '--json'],
+  ]) {
+    const r = runCli(args);
+    assert.equal(r.status, 1, `Expected exit 1 for ${args.join(' ')}`);
+    const parsed = JSON.parse(r.stdout);
+    assert.equal(parsed.ok, false, `Expected JSON { ok: false } for ${args.join(' ')}`);
+    assert.equal(typeof parsed.error, 'string');
+    assert.ok(parsed.error.length > 0);
+  }
+
+  // 4) Bug #8 end-to-end through CLI --json: x402 payment includes enumerable protocol, settled, txHash, reference
+  const txHash = '0x' + 'c'.repeat(64);
+  const baseOffer = {
+    network: 'eip155:8453',
+    scheme: 'exact',
+    asset: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+    amount: '20000',
+    payTo: '0x' + '2'.repeat(40),
+  };
+  const x402Sig = Buffer.from(JSON.stringify({ x402Version: 2, accepted: baseOffer })).toString('base64url');
+  const x402ReceiptHdr = Buffer.from(JSON.stringify({
+    success: true,
+    network: baseOffer.network,
+    transaction: txHash,
+    amount_usdc: '0.02',
+  })).toString('base64url');
+  const paidCli = runCli(
+    ['equity', 'AMD', '--json'],
+    { X402_PAYMENT_SIGNATURE: x402Sig },
+    `async () => Response.json({ ticker: 'AMD' }, { headers: { 'payment-response': '${x402ReceiptHdr}' } })`,
+  );
+  assert.equal(paidCli.status, 0, paidCli.stderr);
+  const cliOut = JSON.parse(paidCli.stdout);
+  assert.equal(cliOut.payment.status, 'gateway_reported');
+  assert.equal(cliOut.payment.protocol, 'x402');
+  assert.equal(cliOut.payment.settled, true);
+  assert.equal(cliOut.payment.txHash, txHash);
+  assert.equal(cliOut.payment.reference, txHash);
+  assert.equal(cliOut.payment.transaction, txHash);
 });

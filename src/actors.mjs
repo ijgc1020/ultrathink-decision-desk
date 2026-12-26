@@ -1,4 +1,4 @@
-import { fetchBoundedText, normalizeBaseUrl } from './http.mjs';
+import { abortError, createAbortScope, fetchBoundedText, normalizeBaseUrl, raceWithSignal, validateAbortSignal } from './http.mjs';
 
 const owner = 'ultrathink-labs';
 function hasControlOrBidi(str) {
@@ -78,14 +78,14 @@ function filterActors(doc, indexed, query, words, clone = false) {
   return { ...doc, count: matches.length, actors: clone ? matches.map(a => structuredClone(a)) : matches };
 }
 
-async function fetchDirectory(baseUrl, fetchImpl, timeoutMs) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+async function fetchDirectory(baseUrl, fetchImpl, timeoutMs, extSignal = null) {
+  if (extSignal?.aborted) throw abortError('Actor directory request aborted.');
+  const scope = createAbortScope(timeoutMs, extSignal);
   try {
     const url = new URL(normalizeBaseUrl(baseUrl) + '/actors.json');
     if (/(^|\.)apify\.com\.?$/i.test(url.hostname)) throw new Error();
     const { res, text: rawText } = await fetchBoundedText(fetchImpl, url.href, {
-      method: 'GET', headers: { accept: 'application/json' }, signal: controller.signal,
+      method: 'GET', headers: { accept: 'application/json' }, signal: scope.signal,
     });
     if (res.status !== 200 || !res.ok ||
         res.headers.get('content-range') !== null ||
@@ -94,16 +94,23 @@ async function fetchDirectory(baseUrl, fetchImpl, timeoutMs) {
     if (!validDirectory(doc)) throw new Error();
     return { doc, indexed: buildIndex(doc) };
   } catch {
+    if (extSignal?.aborted) throw abortError('Actor directory request aborted.');
     throw new Error('Could not verify the Actor directory. Check your gateway and try again.');
   } finally {
-    clearTimeout(timeout);
+    scope.cleanup();
   }
 }
 
 // Fetch only the publisher's complete index. No search data or Desk authorization
 // belongs in this request. Links in the response are for inspection only.
-export async function listActors({ baseUrl, fetchImpl, timeoutMs, actorsCacheTtlMs = 0 }, query, cacheState = null) {
+export async function listActors({ baseUrl, fetchImpl, timeoutMs, actorsCacheTtlMs = 0 }, query, cacheState = null, options = {}) {
   if (typeof query !== 'string') throw new TypeError('Use text to search the Actor directory.');
+  const opts = options ?? {};
+  if (typeof opts !== 'object' || Array.isArray(opts)) {
+    throw new TypeError('Provide listActors options as an object.');
+  }
+  const extSignal = validateAbortSignal(opts.signal);
+  if (extSignal?.aborted) throw abortError('Actor directory request aborted.');
   const words = tokens(query);
   let origin;
   try {
@@ -121,10 +128,15 @@ export async function listActors({ baseUrl, fetchImpl, timeoutMs, actorsCacheTtl
     }
     const pending = cacheState.inFlight;
     if (pending && pending.baseUrl === origin && pending.fetchImpl === fetchImpl) {
-      const loaded = await pending.promise;
+      const loaded = await raceWithSignal(pending.promise, extSignal, 'Actor directory request aborted.');
       return filterActors(loaded.doc, loaded.indexed, query, words, true);
     }
-    const task = { baseUrl: origin, fetchImpl, promise: fetchDirectory(origin, fetchImpl, timeoutMs) };
+    if (extSignal) {
+      const loaded = await fetchDirectory(origin, fetchImpl, timeoutMs, extSignal);
+      cacheState.entry = { baseUrl: origin, fetchImpl, expMs: Date.now() + ttl, ...loaded };
+      return filterActors(loaded.doc, loaded.indexed, query, words, true);
+    }
+    const task = { baseUrl: origin, fetchImpl, promise: fetchDirectory(origin, fetchImpl, timeoutMs, null) };
     cacheState.inFlight = task;
     try {
       const loaded = await task.promise;
@@ -134,6 +146,6 @@ export async function listActors({ baseUrl, fetchImpl, timeoutMs, actorsCacheTtl
       if (cacheState.inFlight === task) cacheState.inFlight = null;
     }
   }
-  const loaded = await fetchDirectory(origin, fetchImpl, timeoutMs);
+  const loaded = await fetchDirectory(origin, fetchImpl, timeoutMs, extSignal);
   return filterActors(loaded.doc, loaded.indexed, query, words, false);
 }

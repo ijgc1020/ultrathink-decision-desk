@@ -74,7 +74,16 @@ test('MCP never receives the signature or consumes its one direct attempt', asyn
   await assert.rejects(c.equityDD('AMD'), /already attempted/);
   const response = await first;
   assert.equal(response.ok, true);
-  assert.deepEqual(response.payment, { status: 'gateway_reported', transaction: receipt().transaction, network: base.network, amountUsdc: '0.02' });
+  assert.deepEqual(response.payment, {
+    status: 'gateway_reported',
+    protocol: 'x402',
+    settled: true,
+    network: base.network,
+    transaction: receipt().transaction,
+    txHash: receipt().transaction,
+    reference: receipt().transaction,
+    amountUsdc: '0.02',
+  });
   assert.equal(response.feedbackCode, 'ut-012345abcdef');
   assert.ok(!JSON.stringify(response).includes(secret));
   await assert.rejects(c.insiderTrades('AMD'), /already attempted/);
@@ -309,13 +318,18 @@ test('P1-11: paymentResult decodes MPP Payment-Receipt and preserves x402 backwa
   assert.equal(rejSettle.status, 'rejected');
   assert.match(rejSettle.message, /Settlement failed/);
 
-  // 5) Backward compatibility: x402 paymentResult keeps exact legacy enumerable fields AND exposes normalized properties
+  // 5) x402 paymentResult exposes all typed fields as enumerable properties (JSON/spread parity with index.d.ts and MPP)
   const x402Pr = paymentResult(ok(receipt()), { company: 'NVIDIA' }, signed());
-  assert.deepEqual(x402Pr, { status: 'gateway_reported', network: base.network, transaction: receipt().transaction, amountUsdc: '0.02' });
-  assert.equal(x402Pr.protocol, 'x402');
-  assert.equal(x402Pr.settled, true);
-  assert.equal(x402Pr.txHash, receipt().transaction);
-  assert.equal(x402Pr.reference, receipt().transaction);
+  assert.deepEqual(x402Pr, {
+    status: 'gateway_reported',
+    protocol: 'x402',
+    settled: true,
+    network: base.network,
+    transaction: receipt().transaction,
+    txHash: receipt().transaction,
+    reference: receipt().transaction,
+    amountUsdc: '0.02',
+  });
 
   // 6) Empty or whitespace payment-response alongside x-payment-response MUST fail closed as conflicting
   for (const emptyPrimary of ['', '   ']) {
@@ -920,4 +934,109 @@ test('v1.7.6: parseMppChallenge preserves request & opaque and decodeMppReceipt 
     );
     assert.equal(res.status, 'unknown', `Expected unknown for invalid cred: ${badCred.slice(0, 80)}`);
   }
+});
+
+test('v1.7.7: enumerable x402 PaymentResult serialization, null/non-object response guard, and RFC 9110 multi-challenge WWW-Authenticate', async () => {
+  // 1) Bug #8: x402 PaymentResult serializes protocol, settled, txHash, reference cleanly via JSON.stringify and object spread
+  const x402Pr = paymentResult(ok(receipt()), { company: 'NVIDIA' }, signed(), 'x402');
+  const expected = {
+    status: 'gateway_reported',
+    protocol: 'x402',
+    settled: true,
+    network: base.network,
+    transaction: receipt().transaction,
+    txHash: receipt().transaction,
+    reference: receipt().transaction,
+    amountUsdc: '0.02',
+  };
+  assert.deepEqual(JSON.parse(JSON.stringify(x402Pr)), expected);
+  assert.deepEqual({ ...x402Pr }, expected);
+
+  // 2) Bug #8 / Fuzzer guard: null, undefined, primitive, or headerless response returns unknownPayment() without throwing TypeError
+  for (const badResp of [null, undefined, 'bad', 42, true, { ok: true, status: 200 }, { ok: true, status: 200, headers: null }]) {
+    const res = paymentResult(badResp, { company: 'NVIDIA' }, signed());
+    assert.equal(res.status, 'unknown');
+    assert.match(res.message, /before retrying/);
+    const mppRes = paymentResult(badResp, { company: 'NVIDIA' }, 'Payment abc', 'mpp');
+    assert.equal(mppRes.status, 'unknown');
+  }
+
+  // 3) Bug #10: RFC 9110 multi-challenge WWW-Authenticate parsing (Bearer + Payment, Payment + Bearer, Basic/Negotiate token68, Digest unquoted tokens, quoted Payment trap)
+  const path = '/v1/x402/equity-dd';
+  const endpoint = `${origin}${path}`;
+  const b64u = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const nowMs = Date.parse('2026-12-26T12:00:00.000Z');
+  const futureExp = '2099-12-31T23:59:59.000Z';
+  const reqObj = {
+    amount: '20000',
+    currency: '0x20C000000000000000000000b9537d11c60E8b50',
+    methodDetails: { chainId: 4217 },
+    recipient: base.payTo,
+  };
+  const reqB64 = b64u(reqObj);
+  const cid = 'challengeId1234567890abcdef';
+  const paymentChal = `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${reqB64}", expires="${futureExp}"`;
+
+  const validMultiHeaders = [
+    `Bearer realm="api.example.com", error="invalid_token", ${paymentChal}`,
+    `${paymentChal}, Bearer realm="api.example.com", error="invalid_token"`,
+    `Basic, ${paymentChal}, Negotiate`,
+    `Negotiate YII+abc/def==, ${paymentChal}`,
+    `${paymentChal}, Negotiate dG9rZW4=`,
+    `Digest realm="api", qop=auth, nonce="abc123", ${paymentChal}, Bearer realm="other"`,
+    `Bearer realm="Payment id=\\"fake\\", realm=\\"gateway.invalid\\"", ${paymentChal}`,
+    new Headers([['www-authenticate', 'Bearer realm="api.example.com"'], ['www-authenticate', paymentChal]]).get('www-authenticate'),
+  ];
+  for (const hdr of validMultiHeaders) {
+    const parsed = parseMppChallenge(hdr, endpoint, '20000', nowMs);
+    assert.ok(parsed, `Expected valid multi-challenge header to parse: ${hdr}`);
+    assert.equal(parsed.challengeId, cid);
+    assert.equal(parsed.amountAtomic, '20000');
+    assert.equal(parsed.request, reqB64);
+  }
+
+  // End-to-end client.quote() with multi-challenge WWW-Authenticate
+  const quoteBody = challenge(path, [base, sol]);
+  const q = await client(async () => Response.json(quoteBody, {
+    status: 402,
+    headers: {
+      'payment-required': encode(quoteBody),
+      'www-authenticate': `Bearer realm="api.example.com", error="invalid_token", ${paymentChal}`,
+    },
+  })).quote('equity-dd', 'AMD');
+  assert.equal(q.mppOffers?.length, 1);
+  assert.equal(q.mppOffers[0].challengeId, cid);
+
+  // Reject duplicate Payment challenges, quoted-only fake Payment, and malformed multi-challenge headers
+  const otherCid = 'challengeId9876543210fedcba';
+  const secondPayment = `Payment id="${otherCid}", realm="gateway.invalid", method="tempo", intent="charge", request="${reqB64}"`;
+  const invalidMultiHeaders = [
+    `${paymentChal}, ${secondPayment}`,
+    `${paymentChal}, Bearer realm="api", ${secondPayment}`,
+    `Payment, ${paymentChal}`,
+    `${paymentChal}, Payment`,
+    `Bearer error_description="Use ${paymentChal.replace(/"/g, '\\"')}"`,
+    `Bearer realm="unclosed, ${paymentChal}`,
+    `${paymentChal}, Bearer realm="unclosed`,
+    `Bearer realm="ok" ${paymentChal}`,
+    `${paymentChal}, `,
+    `, ${paymentChal}`,
+    `Negotiate dG9rZW4==, foo=bar, ${paymentChal}`,
+    `Bearer a b, ${paymentChal}`,
+  ];
+  for (const bad of invalidMultiHeaders) {
+    assert.equal(parseMppChallenge(bad, endpoint, '20000', nowMs), null, `Must reject invalid/ambiguous WWW-Authenticate: ${bad.slice(0, 120)}`);
+  }
+
+  // Strictly O(n) ReDoS check on 16 KiB adversarial multi-challenge headers
+  const advHeaders = [
+    ('Bearer ' + 'a=b,'.repeat(4000)).slice(0, 16384),
+    ('Basic, '.repeat(2500)).slice(0, 16384),
+    ('Bearer ' + 'a'.repeat(8000) + '="' + 'b'.repeat(8000)).slice(0, 16384),
+  ];
+  const t0 = performance.now();
+  for (const adv of advHeaders) {
+    assert.equal(parseMppChallenge(adv, endpoint, '20000', nowMs), null);
+  }
+  assert.ok(performance.now() - t0 < 50, 'Multi-challenge parser must remain strictly O(n) on 16 KiB adversarial headers');
 });

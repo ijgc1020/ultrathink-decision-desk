@@ -71,7 +71,7 @@ jobs:
           mkdir -p assets
           npm pack --ignore-scripts --pack-destination assets
           ver=$(node -p "const p=require('./package.json'); p.name+'@'+p.version")
-          cd assets
+          cd assets || exit 1
           tar -tzf ./*.tgz > files.txt
           grep -qx 'package/index.mjs' files.txt
           grep -qx 'package/index.d.ts' files.txt

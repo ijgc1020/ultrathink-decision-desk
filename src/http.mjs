@@ -87,6 +87,57 @@ export async function readBoundedText(res, maxBytes = MAX_RESPONSE_BYTES) {
   return text;
 }
 
+export function abortError(message = 'Request aborted.') {
+  return Object.assign(new Error(message), { name: 'AbortError', code: 'ABORT_ERR' });
+}
+
+export function validateAbortSignal(signal) {
+  if (signal === undefined) return null;
+  if (!signal || typeof signal !== 'object' || typeof signal.aborted !== 'boolean') {
+    throw new TypeError('Provide signal as an AbortSignal.');
+  }
+  return signal;
+}
+
+export function createAbortScope(timeoutMs, extSignal = null) {
+  const controller = new AbortController();
+  const onExtAbort = () => controller.abort(extSignal.reason);
+  if (extSignal) {
+    if (extSignal.aborted) {
+      controller.abort(extSignal.reason);
+    } else if (typeof extSignal.addEventListener === 'function') {
+      extSignal.addEventListener('abort', onExtAbort, { once: true });
+    }
+  }
+  const timer = controller.signal.aborted
+    ? null
+    : setTimeout(() => controller.abort(), timeoutMs);
+  return {
+    signal: controller.signal,
+    extSignal,
+    cleanup() {
+      if (timer !== null) clearTimeout(timer);
+      if (extSignal && typeof extSignal.removeEventListener === 'function') {
+        extSignal.removeEventListener('abort', onExtAbort);
+      }
+    },
+  };
+}
+
+export function raceWithSignal(promise, extSignal, message = 'Request aborted.') {
+  if (!extSignal) return promise;
+  if (extSignal.aborted) return Promise.reject(abortError(message));
+  if (typeof extSignal.addEventListener !== 'function') return promise;
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortError(message));
+    extSignal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => { extSignal.removeEventListener?.('abort', onAbort); resolve(val); },
+      (err) => { extSignal.removeEventListener?.('abort', onAbort); reject(err); },
+    );
+  });
+}
+
 export async function fetchBoundedText(fetchImpl, url, init = {}, maxBytes = MAX_RESPONSE_BYTES) {
   const res = await fetchStrict(fetchImpl, url, init);
   const text = await readBoundedText(res, maxBytes);

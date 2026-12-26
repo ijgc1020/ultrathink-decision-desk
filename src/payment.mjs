@@ -51,7 +51,7 @@ function offer(row) {
 }
 
 const ISO_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
-const AUTH_PARAM_STICKY_RE = /([a-zA-Z][a-zA-Z0-9_-]*)="((?:\\["\\]|[^"\\])*)"/y;
+const PAYMENT_PARAM_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
 const CHALLENGE_ID_RE = /^[A-Za-z0-9_-]{16,128}$/;
 const BASE64URL_RE = /^[A-Za-z0-9_-]+={0,2}$/;
 const MAX_MPP_OPAQUE_LEN = 4096;
@@ -168,40 +168,213 @@ function decodeStrictJson(encoded) {
   } catch { return null; }
 }
 
+function isOws(c) {
+  return c === 32 || c === 9;
+}
+
+function isTchar(c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+    c === 33 || c === 35 || c === 36 || c === 37 || c === 38 || c === 39 ||
+    c === 42 || c === 43 || c === 45 || c === 46 || c === 94 || c === 95 ||
+    c === 96 || c === 124 || c === 126;
+}
+
+function isToken68Base(c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+    c === 45 || c === 46 || c === 95 || c === 126 || c === 43 || c === 47;
+}
+
+/**
+ * Single-pass O(n) RFC 9110 §11.6.1 multi-challenge WWW-Authenticate parser.
+ * Locates the unique Payment challenge cleanly while rejecting duplicate Payment challenges,
+ * malformed syntax, invalid quoted-pairs, and unbounded parameter counts.
+ */
+function parseWwwAuthenticatePaymentParams(headerValue) {
+  const len = headerValue.length;
+  let pos = 0;
+
+  function skipOws() {
+    while (pos < len && isOws(headerValue.charCodeAt(pos))) pos++;
+  }
+
+  function readToken() {
+    const start = pos;
+    while (pos < len && isTchar(headerValue.charCodeAt(pos))) pos++;
+    return headerValue.slice(start, pos);
+  }
+
+  function readQuotedString(strictPaymentEscapes) {
+    if (pos >= len || headerValue.charCodeAt(pos) !== 34) return null;
+    pos++;
+    let out = '';
+    let segStart = pos;
+    while (pos < len) {
+      const c = headerValue.charCodeAt(pos);
+      if (c === 34) {
+        const val = segStart === pos ? out : out + headerValue.slice(segStart, pos);
+        pos++;
+        return val;
+      }
+      if (c === 92) {
+        if (pos + 1 >= len) return null;
+        const next = headerValue.charCodeAt(pos + 1);
+        if (strictPaymentEscapes && next !== 34 && next !== 92) return null;
+        out += headerValue.slice(segStart, pos) + String.fromCharCode(next);
+        pos += 2;
+        segStart = pos;
+        continue;
+      }
+      pos++;
+    }
+    return null;
+  }
+
+  function tryReadToken68() {
+    let i = pos;
+    while (i < len && isToken68Base(headerValue.charCodeAt(i))) i++;
+    if (i === pos) return false;
+    while (i < len && headerValue.charCodeAt(i) === 61) i++;
+    let j = i;
+    while (j < len && isOws(headerValue.charCodeAt(j))) j++;
+    if (j === len || headerValue.charCodeAt(j) === 44) {
+      pos = i;
+      return true;
+    }
+    return false;
+  }
+
+  let paymentParams = null;
+  let paymentCount = 0;
+  let challengeCount = 0;
+  let totalParams = 0;
+
+  skipOws();
+  if (pos >= len) return null;
+
+  let currentScheme = null;
+  let currentPaymentParamCount = 0;
+  let expectNewChallenge = true;
+
+  function parseAuthParam(name, hadWsBeforeEq) {
+    if (currentScheme === 'payment') {
+      if (hadWsBeforeEq || !PAYMENT_PARAM_NAME_RE.test(name)) return false;
+      pos++; // '='
+      if (pos >= len || headerValue.charCodeAt(pos) !== 34) return false;
+      const val = readQuotedString(true);
+      if (val === null) return false;
+      const key = name.toLowerCase();
+      if (key in paymentParams || key === '__proto__' || key === 'constructor' || key === 'prototype') return false;
+      paymentParams[key] = val;
+      currentPaymentParamCount++;
+      if (currentPaymentParamCount > 32) return false;
+    } else {
+      pos++; // '='
+      skipOws();
+      if (pos >= len) return false;
+      if (headerValue.charCodeAt(pos) === 34) {
+        if (readQuotedString(false) === null) return false;
+      } else {
+        if (!readToken()) return false;
+      }
+      totalParams++;
+      if (totalParams > 128) return false;
+    }
+    return true;
+  }
+
+  function startChallenge(scheme, hadWsAfterScheme) {
+    challengeCount++;
+    if (challengeCount > 16) return false;
+    currentScheme = scheme.toLowerCase();
+    if (currentScheme === 'payment') {
+      paymentCount++;
+      if (paymentCount > 1) return false;
+      paymentParams = Object.create(null);
+      currentPaymentParamCount = 0;
+    }
+    if (pos >= len) {
+      expectNewChallenge = true;
+      return true;
+    }
+    if (headerValue.charCodeAt(pos) === 44) {
+      pos++;
+      skipOws();
+      if (pos >= len) return false;
+      expectNewChallenge = true;
+      return true;
+    }
+    if (!hadWsAfterScheme) return false;
+    if (currentScheme !== 'payment' && tryReadToken68()) {
+      skipOws();
+      if (pos >= len) {
+        expectNewChallenge = true;
+        return true;
+      }
+      if (headerValue.charCodeAt(pos) !== 44) return false;
+      pos++;
+      skipOws();
+      if (pos >= len) return false;
+      expectNewChallenge = true;
+      return true;
+    }
+    const paramName = readToken();
+    if (!paramName) return false;
+    const afterName = pos;
+    skipOws();
+    if (pos >= len || headerValue.charCodeAt(pos) !== 61) return false;
+    if (!parseAuthParam(paramName, pos > afterName)) return false;
+    skipOws();
+    if (pos >= len) {
+      expectNewChallenge = false;
+      return true;
+    }
+    if (headerValue.charCodeAt(pos) !== 44) return false;
+    pos++;
+    skipOws();
+    if (pos >= len) return false;
+    expectNewChallenge = false;
+    return true;
+  }
+
+  while (pos < len) {
+    const tok = readToken();
+    if (!tok) return null;
+    const afterTok = pos;
+    skipOws();
+    const hadWs = pos > afterTok;
+
+    if (expectNewChallenge) {
+      if (!startChallenge(tok, hadWs)) return null;
+      continue;
+    }
+
+    if (pos < len && headerValue.charCodeAt(pos) === 61) {
+      if (!parseAuthParam(tok, hadWs)) return null;
+      skipOws();
+      if (pos >= len) break;
+      if (headerValue.charCodeAt(pos) !== 44) return null;
+      pos++;
+      skipOws();
+      if (pos >= len) return null;
+    } else {
+      if (!startChallenge(tok, hadWs)) return null;
+    }
+  }
+
+  if (paymentCount !== 1 || currentPaymentParamCount === 0) return null;
+  return paymentParams;
+}
+
 export function parseMppChallenge(headerValue, endpoint, expectedAmountAtomic = null, nowMs = Date.now()) {
   if (typeof headerValue !== 'string' || headerValue.length > 16384 || typeof endpoint !== 'string') return null;
   for (let i = 0; i < headerValue.length; i++) {
     const c = headerValue.charCodeAt(i);
     if ((c < 0x20 && c !== 0x09) || c === 0x7f) return null;
   }
-  const trimmed = headerValue.trim();
-  const prefix = /^Payment\s+/i.exec(trimmed);
-  if (!prefix) return null;
   let expectedHost;
   try { expectedHost = new URL(endpoint).hostname.toLowerCase(); } catch { return null; }
-  const params = Object.create(null);
-  const rest = trimmed.slice(prefix[0].length);
-  const len = rest.length;
-  let pos = 0;
-  let count = 0;
-  while (pos < len) {
-    while (pos < len && (rest.charCodeAt(pos) === 32 || rest.charCodeAt(pos) === 9)) pos++;
-    if (count > 0) {
-      if (rest.charCodeAt(pos) !== 44) return null; // ','
-      pos++;
-      while (pos < len && (rest.charCodeAt(pos) === 32 || rest.charCodeAt(pos) === 9)) pos++;
-    }
-    AUTH_PARAM_STICKY_RE.lastIndex = pos;
-    const m = AUTH_PARAM_STICKY_RE.exec(rest);
-    if (!m) return null;
-    const key = m[1].toLowerCase();
-    if (key in params || key === '__proto__' || key === 'constructor' || key === 'prototype') return null;
-    params[key] = m[2].includes('\\') ? m[2].replace(/\\([\\"])/g, '$1') : m[2];
-    pos = AUTH_PARAM_STICKY_RE.lastIndex;
-    count++;
-    if (count > 32) return null;
-  }
-  if (count === 0) return null;
+  const params = parseWwwAuthenticatePaymentParams(headerValue);
+  if (!params) return null;
   if (params.method !== 'tempo' || params.intent !== 'charge') return null;
   if (!params.realm || params.realm.toLowerCase() !== expectedHost) return null;
   if (!params.id || !CHALLENGE_ID_RE.test(params.id)) return null;
@@ -304,6 +477,7 @@ function atomic(value) {
 }
 
 function decodeMppReceipt(response, credential) {
+  if (!response || typeof response !== 'object' || typeof response.headers?.get !== 'function') return unknownPayment();
   const mppHeader = response.headers.get('payment-receipt');
   if (typeof mppHeader !== 'string' || !mppHeader.trim()) return unknownPayment();
   if (response.headers.get('payment-response') !== null || response.headers.get('x-payment-response') !== null) {
@@ -378,6 +552,7 @@ function decodeMppReceipt(response, credential) {
 }
 
 export function paymentResult(response, body, signature, protocol = null) {
+  if (!response || typeof response !== 'object') return unknownPayment();
   if (body?.code === 'SETTLEMENT_UNKNOWN' || body?.charged === null || body?.settled === null) return unknownPayment();
   if (!response.ok) {
     if (response.status === 402) {
@@ -397,6 +572,7 @@ export function paymentResult(response, body, signature, protocol = null) {
   if (response.status !== 200 || body?.charged === false || body?.settled === false) {
     return unknownPayment();
   }
+  if (typeof response.headers?.get !== 'function') return unknownPayment();
   if (protocol === 'mpp') {
     return decodeMppReceipt(response, signature);
   }
@@ -422,12 +598,14 @@ export function paymentResult(response, body, signature, protocol = null) {
       !(accepted.network === BASE ? /^0x[0-9a-f]{64}$/i : /^[1-9A-HJ-NP-Za-km-z]{64,88}$/).test(tx)) {
     return unknownPayment();
   }
-  const result = { status: 'gateway_reported', network: accepted.network, transaction: tx, amountUsdc: accepted.amountUsdc };
-  Object.defineProperties(result, {
-    protocol: { value: 'x402', enumerable: false },
-    settled: { value: true, enumerable: false },
-    txHash: { value: tx, enumerable: false },
-    reference: { value: tx, enumerable: false },
-  });
-  return result;
+  return {
+    status: 'gateway_reported',
+    protocol: 'x402',
+    settled: true,
+    network: accepted.network,
+    transaction: tx,
+    txHash: tx,
+    reference: tx,
+    amountUsdc: accepted.amountUsdc,
+  };
 }

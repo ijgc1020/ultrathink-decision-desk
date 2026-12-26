@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { UltrathinkClient } from './client.mjs';
+import { UltrathinkClient, isJsonRpcResponseFrame } from './client.mjs';
 
 const MAX_CONCURRENCY = 8;
 const MAX_QUEUE_DEPTH = 128;
@@ -229,17 +229,24 @@ export function startMcpStdioBridge(options = {}) {
       return;
     }
 
-    if (!msg || typeof msg !== 'object' || Array.isArray(msg) ||
-        msg.jsonrpc !== '2.0' || typeof msg.method !== 'string' || !msg.method.trim()) {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg.jsonrpc !== '2.0') {
       const wait = writeFrame({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
       if (wait) await wait;
       return;
     }
 
-    // JSON-RPC notifications (no id) require no response.
+    const isClientResponse = isJsonRpcResponseFrame(msg);
+    if (!isClientResponse && (typeof msg.method !== 'string' || !msg.method.trim() ||
+        Object.hasOwn(msg, 'result') || Object.hasOwn(msg, 'error'))) {
+      const wait = writeFrame({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
+      if (wait) await wait;
+      return;
+    }
+
+    // JSON-RPC notifications (no id) and client responses require no reply on stdout.
     // Request IDs must be a string or safe integer (reject null, floats, objects, arrays, booleans).
-    const isNotification = !Object.hasOwn(msg, 'id') || msg.id === undefined;
-    if (!isNotification) {
+    const isNotification = !isClientResponse && (!Object.hasOwn(msg, 'id') || msg.id === undefined);
+    if (!isClientResponse && !isNotification) {
       const validId = typeof msg.id === 'string' || Number.isSafeInteger(msg.id);
       if (!validId) {
         const wait = writeFrame({
@@ -256,22 +263,23 @@ export function startMcpStdioBridge(options = {}) {
       return;
     }
 
-    if (msg.method === 'ping' && !isNotification) {
+    if (!isClientResponse && msg.method === 'ping' && !isNotification) {
       const wait = writeFrame({ jsonrpc: '2.0', id: msg.id, result: {} });
       if (wait) await wait;
       return;
     }
 
+    const expectsReply = !isNotification && !isClientResponse;
     try {
       const resp = await client.mcpRequest(msg, { signal: closeController.signal });
-      if (!isNotification && resp && !outputClosed) {
+      if (expectsReply && resp && !outputClosed) {
         const wait = writeFrame(resp);
         if (wait) await wait;
       }
     } catch (err) {
       if (outputClosed || closeController.signal.aborted) return;
       safeErrWrite(`[ultrathink-decision-desk] upstream error: ${err?.message || String(err)}\n`);
-      if (!isNotification) {
+      if (expectsReply) {
         const wait = writeFrame({
           jsonrpc: '2.0',
           id: msg.id,
@@ -316,6 +324,7 @@ export function startMcpStdioBridge(options = {}) {
         const msg = JSON.parse(trimmed);
         if (msg && typeof msg === 'object' && !Array.isArray(msg)) {
           if (typeof msg.method === 'string' && !('id' in msg)) return; // JSON-RPC 2.0 notification: MUST NOT reply
+          if (isJsonRpcResponseFrame(msg)) return; // JSON-RPC 2.0 client response: MUST NOT reply
           if (typeof msg.id === 'string' || Number.isSafeInteger(msg.id)) reqId = msg.id;
         }
       } catch { /* fall through with id: null */ }

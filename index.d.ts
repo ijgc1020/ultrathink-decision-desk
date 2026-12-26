@@ -19,6 +19,13 @@ export type DeskFetch = typeof globalThis extends { fetch: infer F } ? F : (
   (url: string, init: { method?: string; redirect?: 'error'; credentials?: 'omit'; referrerPolicy?: 'no-referrer'; body?: string; headers: Record<string, string>; signal: unknown }) => Promise<DeskFetchResponse>
 );
 
+export interface DeskAbortSignal {
+  readonly aborted: boolean;
+  readonly reason?: unknown;
+  addEventListener?(...args: any[]): void;
+  removeEventListener?(...args: any[]): void;
+}
+
 export interface DeskInput {
   on(event: string, listener: (...args: any[]) => void): unknown;
   pause(): unknown;
@@ -48,6 +55,7 @@ export interface CompanyLookupOptions {
   domain?: string;
   forcePaid?: boolean;
   paymentAuthorization?: string;
+  signal?: DeskAbortSignal;
 }
 
 export interface PredictionOptions {
@@ -56,6 +64,7 @@ export interface PredictionOptions {
   market_id?: string;
   forcePaid?: boolean;
   paymentAuthorization?: string;
+  signal?: DeskAbortSignal;
 }
 
 export declare const DEFAULT_BASE_URL: string;
@@ -312,27 +321,27 @@ export declare class UltrathinkClient {
   toolset: string;
   constructor(options?: UltrathinkClientOptions);
   /** Fetch public listings anonymously and filter locally. Never starts an Actor. */
-  listActors(query?: string): Promise<ActorDirectory>;
+  listActors(query?: string, options?: { signal?: DeskAbortSignal }): Promise<ActorDirectory>;
   /** Fetch the public SEP-1649 MCP server card anonymously (`GET /.well-known/mcp/server-card.json`). */
-  serverCard(): Promise<McpServerCard>;
-  quote<P extends QuoteProduct>(product: P, value: string, options?:
+  serverCard(options?: { signal?: DeskAbortSignal }): Promise<McpServerCard>;
+  quote<P extends QuoteProduct>(product: P, value: string, options?: (
     P extends 'company-compliance-dd' ? Omit<CompanyLookupOptions, 'forcePaid' | 'paymentAuthorization'> :
     P extends 'insider-trades' | 'equity-dd' ? SecFilters :
     P extends 'prediction-edge' ? Omit<PredictionOptions, 'forcePaid' | 'paymentAuthorization'> :
     P extends 'token-verdict' ? { chain?: string } :
     P extends 'web-extract' ? { maxChars?: number } : Record<string, never>
-  ): Promise<PriceQuote>;
-  equityDD(ticker: string, opts?: SecFilters & { forcePaid?: boolean; paymentAuthorization?: string }): Promise<UltrathinkResponse>;
-  insiderTrades(ticker: string, opts?: SecFilters & { paymentAuthorization?: string }): Promise<UltrathinkResponse>;
+  ) & { signal?: DeskAbortSignal }): Promise<PriceQuote>;
+  equityDD(ticker: string, opts?: SecFilters & { forcePaid?: boolean; paymentAuthorization?: string; signal?: DeskAbortSignal }): Promise<UltrathinkResponse>;
+  insiderTrades(ticker: string, opts?: SecFilters & { paymentAuthorization?: string; signal?: DeskAbortSignal }): Promise<UltrathinkResponse>;
   predictionEdge(query?: string, opts?: PredictionOptions): Promise<UltrathinkResponse>;
-  tokenVerdict(address: string, chain?: string, opts?: { forcePaid?: boolean; paymentAuthorization?: string }): Promise<UltrathinkResponse>;
+  tokenVerdict(address: string, chain?: string, opts?: { forcePaid?: boolean; paymentAuthorization?: string; signal?: DeskAbortSignal }): Promise<UltrathinkResponse>;
   companyComplianceDD(company: string, opts?: CompanyLookupOptions): Promise<UltrathinkResponse>;
-  webExtract(url: string, opts?: { maxChars?: number; forcePaid?: boolean; paymentAuthorization?: string }): Promise<UltrathinkResponse>;
-  mcpRequest(payload: Record<string, any>, options?: { signal?: AbortSignal }): Promise<any>;
-  listTools(): Promise<McpToolDefinition[]>;
-  listResources(): Promise<McpResource[]>;
-  readResource(uri: string): Promise<McpResourceContent[]>;
-  callTool(name: string, args?: Record<string, any>): Promise<any>;
+  webExtract(url: string, opts?: { maxChars?: number; forcePaid?: boolean; paymentAuthorization?: string; signal?: DeskAbortSignal }): Promise<UltrathinkResponse>;
+  mcpRequest(payload: Record<string, any>, options?: { signal?: DeskAbortSignal }): Promise<any>;
+  listTools(options?: { signal?: DeskAbortSignal }): Promise<McpToolDefinition[]>;
+  listResources(options?: { signal?: DeskAbortSignal }): Promise<McpResource[]>;
+  readResource(uri: string, options?: { signal?: DeskAbortSignal }): Promise<McpResourceContent[]>;
+  callTool(name: string, args?: Record<string, any>, options?: { signal?: DeskAbortSignal }): Promise<any>;
 }
 
 export declare function createOpenAITools(client?: UltrathinkClient): {

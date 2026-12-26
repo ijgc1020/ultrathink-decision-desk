@@ -552,6 +552,9 @@ test('v1.7.5: retry hardening (full jitter, delta-seconds & HTTP-date Retry-Afte
   assert.equal(parseRetryAfterMs('Sun Feb 30 12:00:00 2027', nowMs), null);
   assert.equal(parseRetryAfterMs('Monday, 26-Dec-50 12:00:00 GMT', nowMs), 10_000);
   assert.equal(parseRetryAfterMs('Sunday, 26-Dec-99 12:00:00 GMT', nowMs), 0);
+  // Exact timestamp-level 50-year horizon (not year-only): 31-Dec-76 on 2026-01-01 is >50 years ahead -> 1976 (0 ms)
+  assert.equal(parseRetryAfterMs('Thursday, 31-Dec-76 23:59:59 GMT', Date.UTC(2026, 0, 1, 0, 0, 0)), 0);
+  assert.equal(parseRetryAfterMs('Thursday, 01-Jan-76 00:00:00 GMT', Date.UTC(2026, 0, 1, 0, 0, 0)), 10_000);
 
   // 3) Retry-After: 999999 never stalls indefinitely (respects 10_000 ms cap and remaining timeout budget)
   let hugeRaAttempts = 0;
@@ -804,4 +807,139 @@ test('v1.7.6: MPP_AUTH_TOKEN_RE enforces strict base64url (rejects +, /, ., ~ cl
 
   assert.equal(fetchCalls, 2);
   assert.deepEqual(seenAuth, ['Payment ' + validNoPad, 'Payment ' + validPadded]);
+});
+
+test('v1.7.7: Z3 IPv6 SSRF parity (RFC 9602 5f00::/16, RFC 9637 3fff::/20, rbndr.us) & AbortSignal propagation across REST and MCP methods', async () => {
+  // 1) SSRF parity: block 5f00::/16, 3fff::/20, rbndr.us & *.rbndr.us
+  let ssrfCalls = 0;
+  const ssrfClient = new UltrathinkClient({
+    baseUrl: origin,
+    apiKey: '',
+    paymentSignature: '',
+    paymentAuthorization: '',
+    fetch: async () => { ssrfCalls++; return Response.json({ ok: true }); },
+  });
+  for (const blocked of [
+    'http://[5f00::1]/',
+    'https://[5f00:ffff:1234::1]/',
+    'http://[3fff::1]/',
+    'https://[3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff]/',
+    'https://rbndr.us/',
+    'https://rbndr.us./',
+    'https://7f000001.c0a80001.rbndr.us/',
+    'https://sub.rbndr.us./',
+  ]) {
+    await assert.rejects(() => ssrfClient.webExtract(blocked), TypeError, `webExtract must block ${blocked}`);
+    await assert.rejects(() => ssrfClient.companyComplianceDD('Mistral', { domain: blocked }), TypeError, `domain must block ${blocked}`);
+  }
+  assert.equal(ssrfCalls, 0, 'Blocked SSRF URLs must never reach fetch');
+
+  // Positive boundary controls: addresses just outside 3fff::/20, 5f00::/16, and non-rbndr.us host pass
+  for (const allowed of ['https://[3fff:1000::1]/', 'https://[5f01::1]/', 'https://notrbndr.us/']) {
+    const r = await ssrfClient.webExtract(allowed);
+    assert.equal(r.ok, true, `Expected boundary public URL to be allowed: ${allowed}`);
+  }
+  assert.equal(ssrfCalls, 3);
+
+  // 2) Pre-aborted signal aborts BEFORE fetch and does NOT consume single-use paymentSignature
+  let preAbortCalls = 0;
+  const sig = toBase64Url({ x402Version: 2, accepted: baseOffer });
+  const paidClient = new UltrathinkClient({
+    baseUrl: origin,
+    apiKey: '',
+    paymentSignature: sig,
+    fetch: async () => {
+      preAbortCalls++;
+      return Response.json({ ok: true }, { headers: { 'payment-response': toBase64Url(receiptObj()) } });
+    },
+  });
+  const alreadyAborted = new AbortController();
+  alreadyAborted.abort('pre-cancelled');
+  await assert.rejects(() => paidClient.equityDD('AMD', { signal: alreadyAborted.signal }), { code: 'ABORT_ERR' });
+  assert.equal(preAbortCalls, 0, 'Pre-aborted signal must not dispatch fetch');
+  // Single-use signature was NOT consumed, so subsequent request succeeds
+  const paidOk = await paidClient.equityDD('AMD');
+  assert.equal(paidOk.ok, true);
+  assert.equal(preAbortCalls, 1);
+
+  // Structural DeskAbortSignal without addEventListener works (both aborted: false and aborted: true)
+  const minimalOk = await ssrfClient.webExtract('https://example.com/', { signal: { aborted: false } });
+  assert.equal(minimalOk.ok, true);
+  await assert.rejects(() => ssrfClient.webExtract('https://example.com/', { signal: { aborted: true } }), { code: 'ABORT_ERR' });
+  await assert.rejects(() => ssrfClient.equityDD('NVDA', { signal: 'not-a-signal' }), TypeError);
+  await assert.rejects(() => ssrfClient.listTools({ signal: null }), TypeError);
+
+  // 3) Mid-flight AbortSignal propagates to fetch init.signal across EVERY REST & MCP method
+  const makeHangingClient = (extraOpts = {}) => {
+    let abortedCount = 0;
+    const c = new UltrathinkClient({
+      baseUrl: origin,
+      apiKey: '',
+      paymentSignature: '',
+      paymentAuthorization: '',
+      timeoutMs: 25000,
+      ...extraOpts,
+      fetch: async (_url, init) => new Promise((_res, rej) => {
+        if (init.signal.aborted) {
+          abortedCount++;
+          rej(new Error('aborted'));
+          return;
+        }
+        init.signal.addEventListener('abort', () => {
+          abortedCount++;
+          rej(new Error('aborted'));
+        }, { once: true });
+      }),
+    });
+    return { c, getAbortedCount: () => abortedCount };
+  };
+
+  const cases = [
+    ['equityDD', (c, signal) => c.equityDD('NVDA', { signal })],
+    ['insiderTrades', (c, signal) => c.insiderTrades('NVDA', { signal })],
+    ['predictionEdge', (c, signal) => c.predictionEdge('bitcoin', { signal })],
+    ['tokenVerdict', (c, signal) => c.tokenVerdict('So11111111111111111111111111111111111111112', 'solana', { signal })],
+    ['companyComplianceDD', (c, signal) => c.companyComplianceDD('Mistral', { country: 'FR', signal })],
+    ['webExtract', (c, signal) => c.webExtract('https://example.com', { signal })],
+    ['quote', (c, signal) => c.quote('equity-dd', 'NVDA', { signal })],
+    ['serverCard', (c, signal) => c.serverCard({ signal })],
+    ['listActors', (c, signal) => c.listActors('sec', { signal })],
+    ['mcpRequest', (c, signal) => c.mcpRequest({ jsonrpc: '2.0', id: 1, method: 'ping' }, { signal })],
+    ['listTools', (c, signal) => c.listTools({ signal })],
+    ['listResources', (c, signal) => c.listResources({ signal })],
+    ['readResource', (c, signal) => c.readResource('https://api.eurocompliancestudio.com/actors.json', { signal })],
+    ['callTool', (c, signal) => c.callTool('equity_due_diligence', { ticker: 'NVDA' }, { signal })],
+  ];
+  for (const [label, invoke] of cases) {
+    const { c, getAbortedCount } = makeHangingClient();
+    const ac = new AbortController();
+    const p = invoke(c, ac.signal);
+    queueMicrotask(() => ac.abort());
+    await assert.rejects(p, { code: 'ABORT_ERR' }, `${label} must reject with ABORT_ERR on signal abort`);
+    assert.equal(getAbortedCount(), 1, `${label} must propagate abort to fetch init.signal`);
+  }
+
+  // 4) Cached listTools & listActors with coalesced in-flight promise: aborting caller B does not break caller A
+  let releaseTools;
+  const holdTools = new Promise(r => { releaseTools = r; });
+  const cachedClient = new UltrathinkClient({
+    baseUrl: origin,
+    apiKey: '',
+    paymentSignature: '',
+    paymentAuthorization: '',
+    toolsCacheTtlMs: 5000,
+    fetch: async (_u, init) => {
+      await holdTools;
+      const req = JSON.parse(init.body);
+      return Response.json({ jsonrpc: '2.0', id: req.id, result: { tools: [{ name: 't1' }] } });
+    },
+  });
+  const pA = cachedClient.listTools();
+  const acB = new AbortController();
+  const pB = cachedClient.listTools({ signal: acB.signal });
+  acB.abort();
+  await assert.rejects(pB, { code: 'ABORT_ERR' });
+  releaseTools();
+  const toolsA = await pA;
+  assert.equal(toolsA[0].name, 't1');
 });
