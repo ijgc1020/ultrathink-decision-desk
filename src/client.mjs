@@ -122,11 +122,12 @@ function isForbiddenHost(hostname) {
     }
     return false;
   }
-  if (h === 'localhost' || h === 'metadata.google.internal' || h === 'metadata.goog' ||
+  if (h === 'localhost' || h === 'metadata.google.internal' || h === 'metadata.goog' || h === 'metadata.azure.com' ||
       h === 'localtest.me' || h === 'lvh.me' || h === 'vcap.me' ||
       h === 'traefik.me' || h === 'localho.st' ||
       h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.lan') ||
-      h.endsWith('.internal') || h.endsWith('.arpa') || h.endsWith('.metadata.goog') ||
+      h.endsWith('.internal') || h.endsWith('.intranet') || h.endsWith('.corp') ||
+      h.endsWith('.arpa') || h.endsWith('.metadata.goog') ||
       h.endsWith('.nip.io') || h.endsWith('.sslip.io') || h.endsWith('.xip.io') ||
       h.endsWith('.localtest.me') || h.endsWith('.lvh.me') || h.endsWith('.vcap.me') ||
       h.endsWith('.traefik.me') || h.endsWith('.localho.st') ||
