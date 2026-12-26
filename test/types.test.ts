@@ -10,6 +10,7 @@ import {
   type ActorDirectory,
   type EquityFundamentals,
   type McpServerCard,
+  type McpToolDefinition,
   type MppOffer,
   type MppPaymentReceipt,
   type PaymentResult,
@@ -96,6 +97,34 @@ const _web: Promise<UltrathinkResponse> = client.webExtract('https://example.com
 const _quote: Promise<PriceQuote> = client.quote('equity-dd', 'NVDA', filters);
 const _mppCheck: MppOffer | undefined = undefined;
 const _mppDesc: AssertExact<MppOffer['description'], string | undefined> = true;
+const _mppReq: AssertExact<MppOffer['request'], string> = true;
+const _mppOpaque: AssertExact<MppOffer['opaque'], string | undefined> = true;
+const _mppSample: MppOffer = {
+  protocol: 'mpp',
+  method: 'tempo',
+  intent: 'charge',
+  chainId: 4217,
+  network: 'eip155:4217',
+  asset: '0x20C000000000000000000000b9537d11c60E8b50',
+  payTo: '0x' + 'b'.repeat(40),
+  amountAtomic: '20000',
+  amountUsdc: '0.02',
+  realm: 'api.eurocompliancestudio.com',
+  challengeId: 'challengeId1234567890abcdef',
+  request: 'eyJhbW91bnQiOiIyMDAwMCJ9',
+  opaque: 'eyJyb3V0ZSI6Ii92MS94NDAyL2VxdWl0eS1kZCJ9',
+};
+const _toolTitle: AssertExact<McpToolDefinition['title'], string | undefined> = true;
+const _toolOut: AssertExact<McpToolDefinition['outputSchema'], Record<string, unknown> | undefined> = true;
+const _toolAnn: AssertExact<McpToolDefinition['annotations'], Record<string, unknown> | undefined> = true;
+const _toolSample: McpToolDefinition = {
+  name: 'equity_due_diligence',
+  title: 'Equity Due Diligence',
+  description: 'SEC XBRL fundamentals and insider trades',
+  inputSchema: { type: 'object' },
+  outputSchema: { type: 'object' },
+  annotations: { readOnlyHint: true },
+};
 const _mppReceipt: MppPaymentReceipt = {
   status: 'gateway_reported',
   protocol: 'mpp',
@@ -130,12 +159,14 @@ const _csv: Promise<string> = exportTradesCsv({ ok: true });
 const _openai = createOpenAITools(client);
 const _anthropic = createAnthropicTools(client);
 const _mcpReq: Promise<any> = client.mcpRequest({ jsonrpc: '2.0', id: 1, method: 'ping' }, { signal: new AbortController().signal });
+const _mcpReqNoOpts: Promise<any> = client.mcpRequest({ jsonrpc: '2.0', id: 2, method: 'ping' });
 const _bridge = () => startMcpStdioBridge({ client, toolset: 'sec,markets' });
 
 void [
   _f01, _f02, _f03, _f04, _f05, _f06, _f07, _f08, _f09, _f10, _f11, _f12,
   _f13, _f14, _f15, _f16, _f17, _f18, _f19, _f20, _f21, _f22, _f23, _f24,
   sampleFundamentals, _toolset, _payAuth, _tickers, _dd, _ins, _pred, _tok, _comp, _web,
-  _quote, _mppCheck, _mppDesc, _pr1, _pr2, _actors, _card, _tools,
-  _resources, _resource, _receipt, _csv, _openai, _anthropic, _mcpReq, _bridge,
+  _quote, _mppCheck, _mppDesc, _mppReq, _mppOpaque, _mppSample, _toolTitle, _toolOut, _toolAnn, _toolSample,
+  _pr1, _pr2, _actors, _card, _tools,
+  _resources, _resource, _receipt, _csv, _openai, _anthropic, _mcpReq, _mcpReqNoOpts, _bridge,
 ];

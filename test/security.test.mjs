@@ -724,3 +724,81 @@ test('Omega v3 SSRF parity: rejects double-trailing-dot non-canonical IPv4 hosts
   }
   assert.equal(called, 0);
 });
+
+test('v1.7.6: MPP_AUTH_TOKEN_RE enforces strict base64url (rejects +, /, ., ~ client-side while accepting valid base64url)', async () => {
+  let fetchCalls = 0;
+  const seenAuth = [];
+  const txHash = '0x' + 'a'.repeat(64);
+  const receiptHdr = toBase64Url({ method: 'tempo', reference: txHash, status: 'success' });
+  const c = new UltrathinkClient({
+    baseUrl: origin,
+    apiKey: '',
+    paymentSignature: '',
+    paymentAuthorization: '',
+    fetch: async (_url, init) => {
+      fetchCalls++;
+      seenAuth.push(init.headers['authorization']);
+      return Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': receiptHdr } });
+    },
+  });
+
+  // Standard base64 (+, /), URI unreserved (., ~), bad-length/unaligned padding, and non-canonical trailing bits MUST fail closed before network dispatch
+  for (const bad of [
+    'abc+def',
+    'abc/def',
+    'abc.def',
+    'abc~def',
+    'Payment abc+def==',
+    'Payment abc/def==',
+    'Payment abc.def',
+    'Payment abc~def',
+    'a',
+    'abcde',
+    'ab=',
+    'a==',
+    'a=',
+    'abc==',
+    'AB==',
+    'AB',
+    'YWJ=',
+    'YWJ',
+    'Payment a',
+    'Payment ab=',
+    'Payment a==',
+    'Payment AB==',
+  ]) {
+    assert.throws(
+      () => new UltrathinkClient({ baseUrl: origin, paymentAuthorization: bad }),
+      TypeError,
+      `constructor must reject non-base64url token: ${bad}`,
+    );
+    await assert.rejects(
+      () => c.equityDD('AMD', { paymentAuthorization: bad }),
+      TypeError,
+      `per-call paymentAuthorization must reject non-base64url token: ${bad}`,
+    );
+  }
+  assert.equal(fetchCalls, 0, 'Non-base64url MPP tokens must never dispatch a network request');
+
+  // Positive control: valid base64url tokens (with -, _, and optional = / == padding) are accepted
+  const cid = 'challengeId1234567890abcdef';
+  const validNoPad = toBase64Url({
+    challenge: { id: cid, method: 'tempo', intent: 'charge' },
+    payload: { type: 'hash', hash: txHash },
+    padCheck: '>>>???\u00ff\u00fe',
+  });
+  assert.ok(validNoPad.includes('-') && validNoPad.includes('_'), 'fixture should exercise base64url - and _ characters');
+  const padRem = validNoPad.length % 4;
+  const validPadded = padRem ? validNoPad + '='.repeat(4 - padRem) : validNoPad;
+
+  const r1 = await c.equityDD('AMD', { paymentAuthorization: validNoPad });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.payment.status, 'gateway_reported');
+
+  const r2 = await c.equityDD('AMD', { paymentAuthorization: 'Payment ' + validPadded });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.payment.status, 'gateway_reported');
+
+  assert.equal(fetchCalls, 2);
+  assert.deepEqual(seenAuth, ['Payment ' + validNoPad, 'Payment ' + validPadded]);
+});

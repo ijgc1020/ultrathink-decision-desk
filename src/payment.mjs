@@ -53,6 +53,71 @@ function offer(row) {
 const ISO_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
 const AUTH_PARAM_STICKY_RE = /([a-zA-Z][a-zA-Z0-9_-]*)="((?:\\["\\]|[^"\\])*)"/y;
 const CHALLENGE_ID_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const BASE64URL_RE = /^[A-Za-z0-9_-]+={0,2}$/;
+const MAX_MPP_OPAQUE_LEN = 4096;
+const MAX_MPP_REQUEST_LEN = 8192;
+
+function b64uSextet(code) {
+  if (code >= 65 && code <= 90) return code - 65;
+  if (code >= 97 && code <= 122) return code - 71;
+  if (code >= 48 && code <= 57) return code + 4;
+  if (code === 45) return 62;
+  if (code === 95) return 63;
+  return -1;
+}
+
+/** Validate strict canonical RFC 4648 §5 base64url (aligned padding, len%4 !== 1, zero trailing bits). */
+export function isValidBase64UrlToken(v, maxLen = MAX_MPP_OPAQUE_LEN) {
+  if (typeof v !== 'string' || !v || v.length > maxLen) return false;
+  if (!BASE64URL_RE.test(v)) return false;
+  const pad = v.endsWith('==') ? 2 : (v.endsWith('=') ? 1 : 0);
+  if (pad > 0 && v.length % 4 !== 0) return false;
+  const dataLen = v.length - pad;
+  const rem = dataLen % 4;
+  if (rem === 1) return false;
+  if (rem === 0) return true;
+  const last = b64uSextet(v.charCodeAt(dataLen - 1));
+  return rem === 2 ? (last & 0x0f) === 0 : (last & 0x03) === 0;
+}
+
+function hasOnlySafeValues(value, depth = 0) {
+  if (depth > 8) return false;
+  if (value === null || typeof value !== 'object') return true;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      if (!hasOnlySafeValues(value[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  for (const k of Object.keys(value)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') return false;
+    if (!hasOnlySafeValues(value[k], depth + 1)) return false;
+  }
+  return true;
+}
+
+function isSafePlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value) && hasOnlySafeValues(value, 0);
+}
+
+function isValidMppChargeRequest(req, allowTopLevelChainId = false) {
+  if (!isSafePlainObject(req)) return false;
+  if (!Object.hasOwn(req, 'amount') || typeof req.amount !== 'string' || !/^[1-9]\d{0,17}$/.test(req.amount)) return false;
+  if (!Object.hasOwn(req, 'currency') || typeof req.currency !== 'string' || req.currency.toLowerCase() !== TEMPO_USDC_E) return false;
+  if (!Object.hasOwn(req, 'recipient') || typeof req.recipient !== 'string' || !/^0x[0-9a-f]{40}$/i.test(req.recipient)) return false;
+  const hasMethodDetails = Object.hasOwn(req, 'methodDetails') && req.methodDetails !== undefined;
+  const hasTopChainId = Object.hasOwn(req, 'chainId') && req.chainId !== undefined;
+  if (hasMethodDetails) {
+    if (!isSafePlainObject(req.methodDetails) || !Object.hasOwn(req.methodDetails, 'chainId') || req.methodDetails.chainId !== TEMPO_CHAIN_ID) {
+      return false;
+    }
+    if (hasTopChainId && req.chainId !== TEMPO_CHAIN_ID) return false;
+    return true;
+  }
+  return allowTopLevelChainId && hasTopChainId && req.chainId === TEMPO_CHAIN_ID;
+}
 
 function parseValidIsoMs(v) {
   if (typeof v !== 'string') return NaN;
@@ -144,13 +209,12 @@ export function parseMppChallenge(headerValue, endpoint, expectedAmountAtomic = 
     const expiresMs = parseValidIsoMs(params.expires);
     if (!Number.isFinite(expiresMs) || !Number.isFinite(nowMs) || expiresMs <= nowMs) return null;
   }
+  // Enforce explicit bounded canonical base64url on opaque (<= 4096) and request (<= 8192).
+  if (params.opaque !== undefined && !isValidBase64UrlToken(params.opaque, MAX_MPP_OPAQUE_LEN)) return null;
+  if (!isValidBase64UrlToken(params.request, MAX_MPP_REQUEST_LEN)) return null;
   const req = decodeStrictJson(params.request);
-  if (!req || typeof req !== 'object' || Array.isArray(req)) return null;
-  if (typeof req.amount !== 'string' || !/^[1-9]\d{0,17}$/.test(req.amount)) return null;
+  if (!isValidMppChargeRequest(req, false)) return null;
   if (expectedAmountAtomic && req.amount !== expectedAmountAtomic) return null;
-  if (typeof req.currency !== 'string' || req.currency.toLowerCase() !== TEMPO_USDC_E) return null;
-  if (typeof req.recipient !== 'string' || !/^0x[0-9a-f]{40}$/i.test(req.recipient)) return null;
-  if (req.methodDetails?.chainId !== TEMPO_CHAIN_ID) return null;
   return {
     protocol: 'mpp',
     method: 'tempo',
@@ -163,6 +227,8 @@ export function parseMppChallenge(headerValue, endpoint, expectedAmountAtomic = 
     amountUsdc: formatAtomicUsdc(req.amount),
     realm: params.realm,
     challengeId: params.id,
+    request: params.request,
+    ...(params.opaque ? { opaque: params.opaque } : {}),
     ...(params.description ? { description: params.description } : {}),
     ...(params.expires ? { expires: params.expires } : {}),
   };
@@ -269,13 +335,17 @@ function decodeMppReceipt(response, credential) {
       return unknownPayment();
     }
     if (cred.challenge.request !== undefined) {
-      if (typeof cred.challenge.request !== 'string') return unknownPayment();
-      const req = decodeStrictJson(cred.challenge.request);
-      if (!req || typeof req !== 'object' || Array.isArray(req) ||
-          typeof req.amount !== 'string' || !/^[1-9]\d{0,17}$/.test(req.amount) ||
-          typeof req.currency !== 'string' || req.currency.toLowerCase() !== TEMPO_USDC_E ||
-          typeof req.recipient !== 'string' || !/^0x[0-9a-f]{40}$/i.test(req.recipient) ||
-          req.methodDetails?.chainId !== TEMPO_CHAIN_ID) {
+      const rawReq = cred.challenge.request;
+      let req;
+      if (typeof rawReq === 'string') {
+        if (!isValidBase64UrlToken(rawReq, MAX_MPP_REQUEST_LEN)) return unknownPayment();
+        req = decodeStrictJson(rawReq);
+      } else if (isSafePlainObject(rawReq)) {
+        req = rawReq;
+      } else {
+        return unknownPayment();
+      }
+      if (!isValidMppChargeRequest(req, true)) {
         return unknownPayment();
       }
       amountUsdc = formatAtomicUsdc(req.amount);

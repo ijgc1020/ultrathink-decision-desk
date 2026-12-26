@@ -713,3 +713,211 @@ test('v1.7.5: MPP expiration enforcement (expires <= nowMs rejected, +1000ms acc
     'UTF-8 BOM prefixed MPP payment-receipt must fail closed',
   );
 });
+
+test('v1.7.6: parseMppChallenge preserves request & opaque and decodeMppReceipt accepts validated object-form challenge.request', async () => {
+  const path = '/v1/x402/equity-dd';
+  const endpoint = `${origin}${path}`;
+  const b64u = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const nowMs = Date.parse('2026-12-26T12:00:00.000Z');
+  const futureExp = '2099-12-31T23:59:59.000Z';
+  const reqObj = {
+    amount: '20000',
+    currency: '0x20C000000000000000000000b9537d11c60E8b50',
+    methodDetails: { chainId: 4217 },
+    recipient: base.payTo,
+  };
+  const requestB64 = b64u(reqObj);
+  const opaqueB64 = b64u({ _mpp_nonce: 'nonce_1234567890abcdef', route: path });
+  const cid = 'challengeId1234567890abcdef';
+
+  // 1) parseMppChallenge and client.quote() preserve raw request & opaque on mppOffers[0]
+  const wwwWithOpaque = `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${requestB64}", description="Equity DD", expires="${futureExp}", opaque="${opaqueB64}"`;
+  const parsed = parseMppChallenge(wwwWithOpaque, endpoint, '20000', nowMs);
+  assert.ok(parsed);
+  assert.equal(parsed.request, requestB64);
+  assert.equal(parsed.opaque, opaqueB64);
+  assert.equal(parsed.challengeId, cid);
+  assert.equal(parsed.realm, 'gateway.invalid');
+  assert.equal(parsed.expires, futureExp);
+
+  // Verify via full client.quote() path
+  const quoteBody = challenge(path, [base, sol]);
+  const q = await client(async () => Response.json(quoteBody, {
+    status: 402,
+    headers: { 'payment-required': encode(quoteBody), 'www-authenticate': wwwWithOpaque },
+  })).quote('equity-dd', 'AMD');
+  assert.equal(q.mppOffers?.length, 1);
+  assert.equal(q.mppOffers[0].request, requestB64);
+  assert.equal(q.mppOffers[0].opaque, opaqueB64);
+
+  // When opaque is omitted, request is still preserved and opaque is omitted (not undefined property noise)
+  const wwwNoOpaque = `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${requestB64}", expires="${futureExp}"`;
+  const parsedNoOpaque = parseMppChallenge(wwwNoOpaque, endpoint, '20000', nowMs);
+  assert.ok(parsedNoOpaque);
+  assert.equal(parsedNoOpaque.request, requestB64);
+  assert.equal(Object.hasOwn(parsedNoOpaque, 'opaque'), false);
+
+  // Canonical padded opaque values (rem 2 zero low 4 bits, rem 3 zero low 2 bits) succeed
+  for (const goodOpaque of ['AA==', 'YWI=']) {
+    const parsedGood = parseMppChallenge(
+      `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${requestB64}", expires="${futureExp}", opaque="${goodOpaque}"`,
+      endpoint,
+      '20000',
+      nowMs,
+    );
+    assert.ok(parsedGood, `Must accept canonical padded opaque=${goodOpaque}`);
+    assert.equal(parsedGood.opaque, goodOpaque);
+  }
+
+  // Request explicit length bound (<= 8192 accepted, > 8192 rejected while still well below 16384 header cap)
+  const boundedReqB64 = b64u({ ...reqObj, pad: 'x'.repeat(5900) });
+  assert.ok(boundedReqB64.length > 7500 && boundedReqB64.length <= 8192, `expected <=8192 request, got ${boundedReqB64.length}`);
+  const parsedBoundedReq = parseMppChallenge(
+    `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${boundedReqB64}", expires="${futureExp}"`,
+    endpoint,
+    '20000',
+    nowMs,
+  );
+  assert.ok(parsedBoundedReq);
+  assert.equal(parsedBoundedReq.request, boundedReqB64);
+
+  const oversizeReqB64 = b64u({ ...reqObj, pad: 'x'.repeat(6100) });
+  assert.ok(oversizeReqB64.length > 8192 && oversizeReqB64.length < 10000, `expected >8192 and <10000 request, got ${oversizeReqB64.length}`);
+  const oversizeHdr = `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${oversizeReqB64}", expires="${futureExp}"`;
+  assert.ok(oversizeHdr.length < 16384, 'oversize request test must stay under 16384 header cap to test 8192 request cap non-vacuously');
+
+  // Malformed opaque (including non-canonical trailing bits AB== / YWJ=) or non-base64url / oversize request fails closed
+  const stdReqB64 = Buffer.from(JSON.stringify({ ...reqObj, note: '>>>???\u00ff' }), 'utf8').toString('base64');
+  assert.ok(stdReqB64.includes('+') || stdReqB64.includes('/'));
+  for (const badHeader of [
+    `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${requestB64}", opaque=""`,
+    `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${requestB64}", opaque="abc+def/ghi="`,
+    `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${requestB64}", opaque="abc.def~ghi"`,
+    `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${requestB64}", opaque="abc def"`,
+    `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${requestB64}", opaque="a"`,
+    `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${requestB64}", opaque="ab="`,
+    `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${requestB64}", opaque="a=="`,
+    `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${requestB64}", opaque="AB=="`,
+    `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${requestB64}", opaque="AB"`,
+    `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${requestB64}", opaque="YWJ="`,
+    `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${requestB64}", opaque="YWJ"`,
+    `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${requestB64}", opaque="${'a'.repeat(4097)}"`,
+    `Payment id="${cid}", realm="gateway.invalid", method="tempo", intent="charge", request="${stdReqB64}"`,
+    oversizeHdr,
+  ]) {
+    assert.equal(parseMppChallenge(badHeader, endpoint, '20000', nowMs), null, `Must reject invalid challenge header: ${badHeader.slice(0, 120)}`);
+  }
+
+  // 2) paymentResult() accepts valid object-form cred.challenge.request (both hash and transaction payloads, plus top-level chainId)
+  const txHash = '0x' + 'e'.repeat(64);
+  const receiptTimestamp = '2026-12-26T12:01:00.000Z';
+  const mppReceiptHdr = b64u({ method: 'tempo', reference: txHash, status: 'success', timestamp: receiptTimestamp, challengeId: cid });
+
+  const objReqHashCred = b64u({
+    challenge: { id: cid, realm: 'gateway.invalid', method: 'tempo', intent: 'charge', request: reqObj, expires: futureExp, opaque: opaqueB64 },
+    payload: { type: 'hash', hash: txHash },
+  });
+  const prObjHash = paymentResult(
+    Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': mppReceiptHdr } }),
+    { company: 'AMD' },
+    'Payment ' + objReqHashCred,
+    'mpp',
+  );
+  assert.equal(prObjHash.status, 'gateway_reported');
+  assert.equal(prObjHash.protocol, 'mpp');
+  assert.equal(prObjHash.method, 'tempo');
+  assert.equal(prObjHash.settled, true);
+  assert.equal(prObjHash.network, 'eip155:4217');
+  assert.equal(prObjHash.reference, txHash);
+  assert.equal(prObjHash.txHash, txHash);
+  assert.equal(prObjHash.transaction, txHash);
+  assert.equal(prObjHash.amountUsdc, '0.02');
+  assert.equal(prObjHash.timestamp, receiptTimestamp);
+
+  const objReqTxCred = b64u({
+    challenge: { id: cid, realm: 'gateway.invalid', method: 'tempo', intent: 'charge', request: reqObj, expires: futureExp, opaque: opaqueB64 },
+    payload: { type: 'transaction', signature: '0x76aa' },
+  });
+  const prObjTx = paymentResult(
+    Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': mppReceiptHdr } }),
+    { company: 'AMD' },
+    'Payment ' + objReqTxCred,
+    'mpp',
+  );
+  assert.equal(prObjTx.status, 'gateway_reported');
+  assert.equal(prObjTx.amountUsdc, '0.02');
+
+  // Top-level chainId object form (accepted by Gateway mpp.js:819)
+  const objReqTopChainCred = b64u({
+    challenge: {
+      id: cid,
+      realm: 'gateway.invalid',
+      method: 'tempo',
+      intent: 'charge',
+      request: { amount: '20000', currency: reqObj.currency, recipient: base.payTo, chainId: 4217 },
+    },
+    payload: { type: 'hash', hash: txHash },
+  });
+  const prTopChain = paymentResult(
+    Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': mppReceiptHdr } }),
+    { company: 'AMD' },
+    'Payment ' + objReqTopChainCred,
+    'mpp',
+  );
+  assert.equal(prTopChain.status, 'gateway_reported');
+  assert.equal(prTopChain.amountUsdc, '0.02');
+
+  // End-to-end UltrathinkClient with object-form cred.challenge.request never misclassifies confirmed payment as SETTLEMENT_UNKNOWN
+  const e2eRes = await client(async () => Response.json(
+    { company: 'AMD' },
+    { headers: { 'payment-receipt': mppReceiptHdr } },
+  )).equityDD('AMD', { paymentAuthorization: objReqHashCred });
+  assert.equal(e2eRes.ok, true);
+  assert.equal(e2eRes.payment.status, 'gateway_reported');
+  assert.equal(e2eRes.payment.txHash, txHash);
+  assert.equal(e2eRes.payment.amountUsdc, '0.02');
+
+  // 3) paymentResult() still fails closed on null, array, missing fields, mismatched method/intent, bad chainId, and prototype-polluted objects
+  const protoPollutedRaw = Buffer.from(
+    `{"challenge":{"id":"${cid}","method":"tempo","intent":"charge","request":{"__proto__":{"polluted":true},"amount":"20000","currency":"${reqObj.currency}","recipient":"${base.payTo}","methodDetails":{"chainId":4217}}},"payload":{"type":"hash","hash":"${txHash}"}}`,
+    'utf8',
+  ).toString('base64url');
+  const nestedProtoPollutedRaw = Buffer.from(
+    `{"challenge":{"id":"${cid}","method":"tempo","intent":"charge","request":{"amount":"20000","currency":"${reqObj.currency}","recipient":"${base.payTo}","methodDetails":{"__proto__":{"polluted":true},"chainId":4217}}},"payload":{"type":"hash","hash":"${txHash}"}}`,
+    'utf8',
+  ).toString('base64url');
+  const constructorPollutedRaw = Buffer.from(
+    `{"challenge":{"id":"${cid}","method":"tempo","intent":"charge","request":{"constructor":{"prototype":{"polluted":true}},"amount":"20000","currency":"${reqObj.currency}","recipient":"${base.payTo}","methodDetails":{"chainId":4217}}},"payload":{"type":"hash","hash":"${txHash}"}}`,
+    'utf8',
+  ).toString('base64url');
+
+  const badObjectCreds = [
+    b64u({ challenge: { id: cid, method: 'tempo', intent: 'charge', request: null }, payload: { type: 'hash', hash: txHash } }),
+    b64u({ challenge: { id: cid, method: 'tempo', intent: 'charge', request: [reqObj] }, payload: { type: 'hash', hash: txHash } }),
+    b64u({ challenge: { id: cid, method: 'tempo', intent: 'charge', request: 12345 }, payload: { type: 'hash', hash: txHash } }),
+    b64u({ challenge: { id: cid, method: 'tempo', intent: 'charge', request: {} }, payload: { type: 'hash', hash: txHash } }),
+    b64u({ challenge: { id: cid, method: 'tempo', intent: 'charge', request: { currency: reqObj.currency, recipient: base.payTo, methodDetails: { chainId: 4217 } } }, payload: { type: 'hash', hash: txHash } }),
+    b64u({ challenge: { id: cid, method: 'tempo', intent: 'charge', request: { amount: '20000', recipient: base.payTo, methodDetails: { chainId: 4217 } } }, payload: { type: 'hash', hash: txHash } }),
+    b64u({ challenge: { id: cid, method: 'tempo', intent: 'charge', request: { amount: '20000', currency: reqObj.currency, methodDetails: { chainId: 4217 } } }, payload: { type: 'hash', hash: txHash } }),
+    b64u({ challenge: { id: cid, method: 'tempo', intent: 'charge', request: { amount: '20000', currency: reqObj.currency, recipient: base.payTo } }, payload: { type: 'hash', hash: txHash } }),
+    b64u({ challenge: { id: cid, method: 'tempo', intent: 'charge', request: { amount: '20000', currency: reqObj.currency, recipient: base.payTo, methodDetails: { chainId: 1 } } }, payload: { type: 'hash', hash: txHash } }),
+    b64u({ challenge: { id: cid, method: 'tempo', intent: 'charge', request: { amount: '20000', currency: reqObj.currency, recipient: base.payTo, methodDetails: { chainId: '4217' } } }, payload: { type: 'hash', hash: txHash } }),
+    b64u({ challenge: { id: cid, method: 'tempo', intent: 'charge', request: { amount: '20000', currency: reqObj.currency, recipient: base.payTo, methodDetails: { chainId: 4217 }, chainId: 1 } }, payload: { type: 'hash', hash: txHash } }),
+    b64u({ challenge: { id: cid, method: 'tempo', intent: 'charge', request: { amount: '20000', currency: reqObj.currency, recipient: base.payTo, methodDetails: null } }, payload: { type: 'hash', hash: txHash } }),
+    b64u({ challenge: { id: cid, method: 'other', intent: 'charge', request: reqObj }, payload: { type: 'hash', hash: txHash } }),
+    b64u({ challenge: { id: cid, method: 'tempo', intent: 'session', request: reqObj }, payload: { type: 'hash', hash: txHash } }),
+    b64u({ challenge: { id: cid, method: 'tempo', intent: 'charge', request: stdReqB64 }, payload: { type: 'hash', hash: txHash } }),
+    protoPollutedRaw,
+    nestedProtoPollutedRaw,
+    constructorPollutedRaw,
+  ];
+  for (const badCred of badObjectCreds) {
+    const res = paymentResult(
+      Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': mppReceiptHdr } }),
+      { company: 'AMD' },
+      'Payment ' + badCred,
+      'mpp',
+    );
+    assert.equal(res.status, 'unknown', `Expected unknown for invalid cred: ${badCred.slice(0, 80)}`);
+  }
+});

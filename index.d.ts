@@ -105,6 +105,8 @@ export interface MppOffer {
   amountUsdc: string;
   realm: string;
   challengeId: string;
+  request: string;
+  opaque?: string;
   description?: string;
   expires?: string;
 }
@@ -244,8 +246,11 @@ export interface ActorDirectory {
 
 export interface McpToolDefinition {
   name: string;
+  title?: string;
   description?: string;
   inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  annotations?: Record<string, unknown>;
 }
 export interface McpResource {
   uri: string;

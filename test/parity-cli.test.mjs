@@ -961,9 +961,9 @@ test('Omega v3: MCP bridge detaches output/stderr listeners on normal EOF, abort
   await assert.rejects(() => c.webExtract('https://app.localho.st/'), TypeError);
 });
 
-test('v1.7.5: MCP bridge enforces 4 MiB queueBytes cap (-32000 Server overloaded) and 16 MiB pendingWriteBytes cap; userAgent is 1.7.5', async () => {
-  assert.equal(pkg.version, '1.7.5');
-  assert.equal(new UltrathinkClient({ baseUrl: origin, apiKey: '', paymentSignature: '' }).userAgent, 'ultrathink-decision-desk/1.7.5');
+test('v1.7.6: MCP bridge enforces 4 MiB queueBytes cap (-32000 Server overloaded) and 16 MiB pendingWriteBytes cap; userAgent is 1.7.6', async () => {
+  assert.equal(pkg.version, '1.7.6');
+  assert.equal(new UltrathinkClient({ baseUrl: origin, apiKey: '', paymentSignature: '' }).userAgent, 'ultrathink-decision-desk/1.7.6');
 
   // 1) queueBytes cap (4 MiB): 8 slow in-flight requests + 6 x ~900 KiB queued requests (< 128 count, > 4 MiB bytes)
   let releaseHold;

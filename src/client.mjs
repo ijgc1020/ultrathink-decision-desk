@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { checkResponse } from './receipt.mjs';
 import { parseResultJson } from './result-json.mjs';
-import { paymentResult, readQuote, unknownPayment } from './payment.mjs';
+import { isValidBase64UrlToken, paymentResult, readQuote, unknownPayment } from './payment.mjs';
 import { listActors } from './actors.mjs';
 import { fetchBoundedText, fetchStrict, normalizeBaseUrl, readBoundedText } from './http.mjs';
 
@@ -153,7 +153,7 @@ function normalizeCredential(value, label) {
   return value.trim();
 }
 
-const MPP_AUTH_TOKEN_RE = /^[A-Za-z0-9._~+/-]+={0,2}$/;
+const MPP_AUTH_TOKEN_RE = /^[A-Za-z0-9_-]+={0,2}$/;
 
 function normalizePaymentAuthorization(value) {
   if (value === undefined || value === null || value === '') return '';
@@ -169,7 +169,7 @@ function normalizePaymentAuthorization(value) {
     throw new TypeError('Provide a valid MPP payment authorization token.');
   }
   const token = /^Payment\s+/i.test(trimmed) ? trimmed.replace(/^Payment\s+/i, '').trim() : trimmed;
-  if (!token || token.length > 32768 || !MPP_AUTH_TOKEN_RE.test(token)) {
+  if (!token || !MPP_AUTH_TOKEN_RE.test(token) || !isValidBase64UrlToken(token, 32768)) {
     throw new TypeError('Provide a valid MPP payment authorization token.');
   }
   return token;
