@@ -539,6 +539,17 @@ test('v1.7.5: retry hardening (full jitter, delta-seconds & HTTP-date Retry-Afte
   assert.equal(parseRetryAfterMs('', nowMs), null);
   assert.equal(parseRetryAfterMs(null, nowMs), null);
 
+  // v4.0 MEDIUM: Reject impossible calendar rollovers & enforce RFC 9110 §5.6.7 50-year sliding window on RFC 850 dates
+  assert.equal(parseRetryAfterMs('Sun, 31 Feb 2027 12:00:00 GMT', nowMs), null);
+  assert.equal(parseRetryAfterMs('Wed, 31 Apr 2027 12:00:00 GMT', nowMs), null);
+  assert.equal(parseRetryAfterMs('Mon, 29 Feb 2027 12:00:00 GMT', nowMs), null);
+  assert.equal(parseRetryAfterMs('Fri, 25 Dec 2026 25:00:00 GMT', nowMs), null);
+  assert.equal(parseRetryAfterMs('Fri, 25 Dec 2026 12:60:00 GMT', nowMs), null);
+  assert.equal(parseRetryAfterMs('Fri Dec 31 12:00:00 2027', nowMs), 10_000);
+  assert.equal(parseRetryAfterMs('Sun Feb 30 12:00:00 2027', nowMs), null);
+  assert.equal(parseRetryAfterMs('Monday, 26-Dec-50 12:00:00 GMT', nowMs), 10_000);
+  assert.equal(parseRetryAfterMs('Sunday, 26-Dec-99 12:00:00 GMT', nowMs), 0);
+
   // 3) Retry-After: 999999 never stalls indefinitely (respects 10_000 ms cap and remaining timeout budget)
   let hugeRaAttempts = 0;
   const t0 = performance.now();

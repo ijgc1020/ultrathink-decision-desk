@@ -388,9 +388,19 @@ function guardedText(text, headers) {
 
 const MAX_RETRY_AFTER_MS = 10_000;
 const MAX_BACKOFF_MS = 2000;
-const IMF_FIXDATE_RE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
-const RFC850_DATE_RE = /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} GMT$/;
-const ASCTIME_DATE_RE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?: \d|\d{2}) \d{2}:\d{2}:\d{2} \d{4}$/;
+const HTTP_MONTHS = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
+const IMF_FIXDATE_RE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
+const RFC850_DATE_RE = /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
+const ASCTIME_DATE_RE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?: (\d)|(\d{2})) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/;
+
+function parseStrictUtcCalendar(year, monthIdx, day, hh, mm, ss) {
+  if (hh > 23 || mm > 59 || ss > 59 || day < 1 || day > 31) return null;
+  const ms = Date.UTC(year, monthIdx, day, hh, mm, ss);
+  if (!Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== monthIdx || d.getUTCDate() !== day) return null;
+  return ms;
+}
 
 export function parseRetryAfterMs(headerValue, nowMs = Date.now()) {
   if (typeof headerValue !== 'string') return null;
@@ -400,14 +410,24 @@ export function parseRetryAfterMs(headerValue, nowMs = Date.now()) {
     const sec = Number(trimmed);
     return Number.isFinite(sec) ? Math.min(MAX_RETRY_AFTER_MS, Math.round(sec * 1000)) : MAX_RETRY_AFTER_MS;
   }
-  const isAsctime = ASCTIME_DATE_RE.test(trimmed);
-  if (IMF_FIXDATE_RE.test(trimmed) || RFC850_DATE_RE.test(trimmed) || isAsctime) {
-    if (!Number.isFinite(nowMs)) return null;
-    const at = Date.parse(isAsctime ? trimmed + ' GMT' : trimmed);
-    if (!Number.isFinite(at)) return null;
-    return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, at - nowMs));
+  if (!Number.isFinite(nowMs)) return null;
+  let at = null;
+  let m;
+  if ((m = IMF_FIXDATE_RE.exec(trimmed))) {
+    at = parseStrictUtcCalendar(Number(m[3]), HTTP_MONTHS[m[2]], Number(m[1]), Number(m[4]), Number(m[5]), Number(m[6]));
+  } else if ((m = RFC850_DATE_RE.exec(trimmed))) {
+    // RFC 9110 §5.6.7: interpret 2-digit year within a sliding 50-year window around current year.
+    const nowYear = new Date(nowMs).getUTCFullYear();
+    const century = Math.floor(nowYear / 100) * 100;
+    let year = century + Number(m[3]);
+    if (year > nowYear + 50) year -= 100;
+    else if (year <= nowYear - 50) year += 100;
+    at = parseStrictUtcCalendar(year, HTTP_MONTHS[m[2]], Number(m[1]), Number(m[4]), Number(m[5]), Number(m[6]));
+  } else if ((m = ASCTIME_DATE_RE.exec(trimmed))) {
+    at = parseStrictUtcCalendar(Number(m[7]), HTTP_MONTHS[m[1]], Number(m[2] ?? m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
   }
-  return null;
+  if (at === null) return null;
+  return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, at - nowMs));
 }
 
 function jitteredBackoffMs(attempt) {
