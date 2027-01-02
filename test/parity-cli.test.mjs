@@ -1068,9 +1068,9 @@ test('v1.7.6: MCP bridge enforces 4 MiB queueBytes cap (-32000 Server overloaded
   assert.ok(bufferedBytes <= 16 * 1024 * 1024, `buffered pendingWrites bytes ${bufferedBytes} must be <= 16 MiB`);
 });
 
-test('v1.7.7: HTTP 202 JSON-RPC client responses (client + bridge), CLI missing-value --json output, enumerable CLI x402 JSON, and version 1.7.7', async () => {
-  assert.equal(pkg.version, '1.7.7');
-  assert.equal(new UltrathinkClient({ baseUrl: origin, apiKey: '', paymentSignature: '' }).userAgent, 'ultrathink-decision-desk/1.7.7');
+test('v1.7.7: HTTP 202 JSON-RPC client responses (client + bridge), CLI missing-value --json output, enumerable CLI x402 JSON, and userAgent parity', async () => {
+  assert.match(pkg.version, /^1\.7\.\d+$/);
+  assert.equal(new UltrathinkClient({ baseUrl: origin, apiKey: '', paymentSignature: '' }).userAgent, 'ultrathink-decision-desk/' + pkg.version);
 
   // 1) Bug #7: client.mcpRequest accepts HTTP 202 empty body for valid JSON-RPC client responses & notifications, still rejects 202 empty for requests and 200 empty for responses
   const forwarded = [];

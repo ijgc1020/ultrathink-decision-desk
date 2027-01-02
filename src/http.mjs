@@ -6,6 +6,12 @@ export function normalizeBaseUrl(raw) {
   if (typeof raw !== 'string') {
     throw new TypeError('Provide a valid HTTP or HTTPS gateway URL without credentials or query parameters.');
   }
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f || c === 0x5c) {
+      throw new TypeError('Provide a valid HTTP or HTTPS gateway URL without credentials or query parameters.');
+    }
+  }
   let origin;
   try { origin = new URL(raw.trim()); } catch {}
   if (!origin || !['https:', 'http:'].includes(origin.protocol) ||
@@ -25,8 +31,41 @@ function tooLargeError() {
   return Object.assign(new Error('Gateway response exceeded maximum size limit.'), { code: 'RESPONSE_TOO_LARGE' });
 }
 
+function invalidContentLengthError() {
+  return Object.assign(new Error('Gateway response had an invalid or mismatched Content-Length header.'), {
+    code: 'INVALID_CONTENT_LENGTH',
+  });
+}
+
 function redirectError() {
   return Object.assign(new Error('Gateway redirect blocked.'), { code: 'REDIRECT_BLOCKED' });
+}
+
+const STRICT_DECIMAL_CL_RE = /^[ \t]*([0-9]+)[ \t]*$/;
+
+/** Strict RFC 9110 §8.6 ASCII-decimal Content-Length parser rejecting hex, non-ASCII, and conflicting comma-joined duplicates. */
+export function parseStrictContentLength(headers) {
+  const raw = headers?.get?.('content-length');
+  if (raw === null || raw === undefined) return { present: false, valid: true, value: null };
+  if (typeof raw !== 'string') return { present: true, valid: false, value: null };
+  const parts = raw.split(',');
+  let parsed = null;
+  for (let i = 0; i < parts.length; i++) {
+    const m = STRICT_DECIMAL_CL_RE.exec(parts[i]);
+    if (!m) return { present: true, valid: false, value: null };
+    const n = Number(m[1]);
+    if (!Number.isSafeInteger(n) || n < 0) return { present: true, valid: false, value: null };
+    if (parsed === null) parsed = n;
+    else if (parsed !== n) return { present: true, valid: false, value: null };
+  }
+  return { present: true, valid: true, value: parsed };
+}
+
+function isUncompressed(headers) {
+  const ce = headers?.get?.('content-encoding');
+  if (ce === null || ce === undefined) return true;
+  const trimmed = String(ce).trim().toLowerCase();
+  return trimmed === '' || trimmed === 'identity';
 }
 
 const UTF8_DEC = new TextDecoder('utf-8');
@@ -47,11 +86,18 @@ export async function fetchStrict(fetchImpl, url, init = {}) {
 }
 
 export async function readBoundedText(res, maxBytes = MAX_RESPONSE_BYTES) {
-  const cl = res.headers?.get?.('content-length');
-  if (cl !== null && cl !== undefined && /^\d+$/.test(cl.trim()) && Number(cl) > maxBytes) {
-    await res.body?.cancel?.().catch(() => {});
-    throw tooLargeError();
+  const cl = parseStrictContentLength(res?.headers);
+  if (cl.present) {
+    if (!cl.valid) {
+      await res?.body?.cancel?.().catch(() => {});
+      throw invalidContentLengthError();
+    }
+    if (cl.value > maxBytes) {
+      await res?.body?.cancel?.().catch(() => {});
+      throw tooLargeError();
+    }
   }
+  const verifyLength = cl.present && isUncompressed(res?.headers);
   if (res.body && typeof res.body.getReader === 'function') {
     const reader = res.body.getReader();
     const chunks = [];
@@ -74,6 +120,7 @@ export async function readBoundedText(res, maxBytes = MAX_RESPONSE_BYTES) {
       if (!completed) await reader.cancel().catch(() => {});
       reader.releaseLock?.();
     }
+    if (verifyLength && total !== cl.value) throw invalidContentLengthError();
     const merged = new Uint8Array(total);
     let offset = 0;
     for (const chunk of chunks) {
@@ -83,7 +130,9 @@ export async function readBoundedText(res, maxBytes = MAX_RESPONSE_BYTES) {
     return UTF8_DEC.decode(merged);
   }
   const text = await res.text();
-  if (byteLength(text) > maxBytes) throw tooLargeError();
+  const actualBytes = byteLength(text);
+  if (actualBytes > maxBytes) throw tooLargeError();
+  if (verifyLength && actualBytes !== cl.value) throw invalidContentLengthError();
   return text;
 }
 

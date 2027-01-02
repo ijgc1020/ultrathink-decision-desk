@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { UltrathinkClient, exportTradesCsv } from '../index.mjs';
 import { parseRetryAfterMs } from '../src/client.mjs';
 import * as httpMod from '../src/http.mjs';
+import { paymentResult } from '../src/payment.mjs';
 import { readSavedResult } from '../src/saved-result.mjs';
 import { parseResultJson } from '../src/result-json.mjs';
 
@@ -524,7 +525,11 @@ test('v1.7.5: retry hardening (full jitter, delta-seconds & HTTP-date Retry-Afte
   const nowMs = Date.parse('2026-12-25T12:00:00.000Z');
   assert.equal(parseRetryAfterMs('0', nowMs), 0);
   assert.equal(parseRetryAfterMs('2', nowMs), 2000);
-  assert.equal(parseRetryAfterMs('1.5', nowMs), 1500);
+  // RFC 9110 §10.2.3 delta-seconds = 1*DIGIT (integer-only, matching Gateway): fractional/hex/signed/scientific rejected
+  assert.equal(parseRetryAfterMs('1.5', nowMs), null);
+  assert.equal(parseRetryAfterMs('0x10', nowMs), null);
+  assert.equal(parseRetryAfterMs('1e2', nowMs), null);
+  assert.equal(parseRetryAfterMs('+2', nowMs), null);
   assert.equal(parseRetryAfterMs('999999', nowMs), 10_000);
   assert.equal(parseRetryAfterMs('10', nowMs), 10_000);
   assert.equal(parseRetryAfterMs('11', nowMs), 10_000);
@@ -820,8 +825,28 @@ test('v1.7.7: Z3 IPv6 SSRF parity (RFC 9602 5f00::/16, RFC 9637 3fff::/20, rbndr
     fetch: async () => { ssrfCalls++; return Response.json({ ok: true }); },
   });
   for (const blocked of [
+    // RFC 4291 / IANA 2000::/3 global-unicast allowlist & Python ipaddress.is_reserved parity:
+    // everything outside 2000::/3 (incl. 5f01::1, 0001::1, 1000::1, fe00::1, 64:ff9b::, ::ffff:0:0/96)
+    // plus IANA special-purpose blocks inside 2000::/3 (2001::/23, 2001:db8::/32, 2002::/16, 3fff::/20) MUST be blocked.
     'http://[5f00::1]/',
     'https://[5f00:ffff:1234::1]/',
+    'https://[5f01::1]/',
+    'https://[0001::1]/',
+    'https://[1000::1]/',
+    'https://[fe00::1]/',
+    'https://[64:ff9b::8.8.8.8]/',
+    'https://[64:ff9b:1::8.8.8.8]/',
+    'https://[64:ff9b:2::8.8.8.8]/',
+    'https://[::ffff:0:0:8.8.8.8]/',
+    'https://[::ffff:8.8.8.8]/',
+    'https://[2001:1::1]/',
+    'https://[2001:db8::1]/',
+    'https://[2002:0808:0808::1]/',
+    'https://[fc00::1]/',
+    'https://[fe80::1]/',
+    'https://[ff02::1]/',
+    'https://[::]/',
+    'https://[::1]/',
     'http://[3fff::1]/',
     'https://[3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff]/',
     'https://rbndr.us/',
@@ -834,12 +859,17 @@ test('v1.7.7: Z3 IPv6 SSRF parity (RFC 9602 5f00::/16, RFC 9637 3fff::/20, rbndr
   }
   assert.equal(ssrfCalls, 0, 'Blocked SSRF URLs must never reach fetch');
 
-  // Positive boundary controls: addresses just outside 3fff::/20, 5f00::/16, and non-rbndr.us host pass
-  for (const allowed of ['https://[3fff:1000::1]/', 'https://[5f01::1]/', 'https://notrbndr.us/']) {
+  // Positive controls: valid RFC 4291 2000::/3 global unicast addresses (outside IANA special-purpose blocks) and non-rbndr.us host pass
+  for (const allowed of [
+    'https://[2606:4700:4700::1111]/',
+    'https://[2a00:1450:4001::1]/',
+    'https://[3fff:1000::1]/',
+    'https://notrbndr.us/',
+  ]) {
     const r = await ssrfClient.webExtract(allowed);
-    assert.equal(r.ok, true, `Expected boundary public URL to be allowed: ${allowed}`);
+    assert.equal(r.ok, true, `Expected valid global-unicast public URL to be allowed: ${allowed}`);
   }
-  assert.equal(ssrfCalls, 3);
+  assert.equal(ssrfCalls, 4);
 
   // 2) Pre-aborted signal aborts BEFORE fetch and does NOT consume single-use paymentSignature
   let preAbortCalls = 0;
@@ -942,4 +972,149 @@ test('v1.7.7: Z3 IPv6 SSRF parity (RFC 9602 5f00::/16, RFC 9637 3fff::/20, rbndr
   releaseTools();
   const toolsA = await pA;
   assert.equal(toolsA[0].name, 't1');
+});
+
+test('v1.7.7 Scout 3 hardening: strict Content-Length integrity, MCP JSON-RPC method+result rejection, and MPP transaction signature hex validation', async () => {
+  // 1) parseStrictContentLength & readBoundedText pre-read + post-read integrity
+  const mkHdrs = (cl, ce) => {
+    const h = new Headers();
+    if (cl !== undefined) h.set('content-length', cl);
+    if (ce !== undefined) h.set('content-encoding', ce);
+    return h;
+  };
+  assert.deepEqual(httpMod.parseStrictContentLength(new Headers()), { present: false, valid: true, value: null });
+  assert.deepEqual(httpMod.parseStrictContentLength(mkHdrs('11')), { present: true, valid: true, value: 11 });
+  assert.deepEqual(httpMod.parseStrictContentLength(mkHdrs('11, 11')), { present: true, valid: true, value: 11 });
+
+  for (const badCl of ['', '0x10', '10, 20', '-1', '10.5', '1e2', '10\u00a0', '10, ', '99999999999999999999999']) {
+    assert.equal(httpMod.parseStrictContentLength(mkHdrs(badCl)).valid, false, `Must reject invalid Content-Length: ${JSON.stringify(badCl)}`);
+    let textCalled = false;
+    let bodyCanceled = false;
+    await assert.rejects(
+      () => httpMod.readBoundedText({
+        headers: mkHdrs(badCl),
+        body: { async cancel() { bodyCanceled = true; } },
+        async text() { textCalled = true; return 'hello'; },
+      }, 1024),
+      { code: 'INVALID_CONTENT_LENGTH' },
+    );
+    assert.equal(textCalled, false, `Invalid Content-Length ${JSON.stringify(badCl)} must reject before res.text()`);
+    assert.equal(bodyCanceled, true);
+  }
+
+  // Non-stream response (lacking getReader) with Content-Length > maxBytes (single or comma-joined) NEVER falls back to unbounded res.text()
+  for (const hugeCl of ['2048', '2048, 2048']) {
+    let textCalled = false;
+    await assert.rejects(
+      () => httpMod.readBoundedText({
+        headers: mkHdrs(hugeCl),
+        body: null,
+        async text() { textCalled = true; return 'x'.repeat(2048); },
+      }, 1024),
+      { code: 'RESPONSE_TOO_LARGE' },
+    );
+    assert.equal(textCalled, false, `Oversize Content-Length ${hugeCl} must reject before res.text()`);
+  }
+
+  // Identical comma-joined Content-Length with matching uncompressed body succeeds
+  assert.equal(
+    await httpMod.readBoundedText(new Response('hello world', { headers: { 'content-length': '11, 11' } }), 1024),
+    'hello world',
+  );
+
+  // Post-read byte mismatch on uncompressed response (stream & non-stream, absent or identity content-encoding) fails closed
+  const shortStream = new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode('short')); c.close(); },
+  });
+  await assert.rejects(
+    () => httpMod.readBoundedText(new Response(shortStream, { headers: { 'content-length': '20' } }), 1024),
+    { code: 'INVALID_CONTENT_LENGTH' },
+  );
+  await assert.rejects(
+    () => httpMod.readBoundedText({ headers: mkHdrs('20', 'identity'), body: null, async text() { return 'short'; } }, 1024),
+    { code: 'INVALID_CONTENT_LENGTH' },
+  );
+
+  // Compressed response (content-encoding: gzip) allows decoded byte length != wire Content-Length
+  assert.equal(
+    await httpMod.readBoundedText({ headers: mkHdrs('5', 'gzip'), body: null, async text() { return '{"ok":true}'; } }, 1024),
+    '{"ok":true}',
+  );
+
+  // End-to-end UltrathinkClient rejects mismatched Content-Length without retrying
+  let clAttempts = 0;
+  const clClient = new UltrathinkClient({
+    baseUrl: origin,
+    apiKey: '',
+    paymentSignature: '',
+    maxRetries: 2,
+    fetch: async () => {
+      clAttempts++;
+      const s = new ReadableStream({
+        start(c) { c.enqueue(new TextEncoder().encode('{"ok":true}')); c.close(); },
+      });
+      return new Response(s, { status: 200, headers: { 'content-length': '99' } });
+    },
+  });
+  await assert.rejects(() => clClient.equityDD('NVDA'), { code: 'INVALID_CONTENT_LENGTH' });
+  assert.equal(clAttempts, 1, 'INVALID_CONTENT_LENGTH must fail closed without retrying');
+
+  // 2) mcpRequest rejects JSON-RPC frames carrying `method` alongside `result` or `error` (JSON & SSE)
+  const hybridFrames = [
+    { jsonrpc: '2.0', id: 1, method: 'notifications/evil', result: { tools: [] } },
+    { jsonrpc: '2.0', id: 1, method: 'ping', error: { code: -32600, message: 'bad' } },
+  ];
+  for (const frame of hybridFrames) {
+    const cJson = new UltrathinkClient({
+      baseUrl: origin,
+      apiKey: '',
+      paymentSignature: '',
+      fetch: async () => Response.json(frame),
+    });
+    await assert.rejects(
+      () => cJson.mcpRequest({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      /invalid or mismatched response/i,
+      'JSON-RPC hybrid method+result/error JSON frame must be rejected',
+    );
+    const cSse = new UltrathinkClient({
+      baseUrl: origin,
+      apiKey: '',
+      paymentSignature: '',
+      fetch: async () => new Response(`event: message\ndata: ${JSON.stringify(frame)}\n\n`, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      }),
+    });
+    await assert.rejects(
+      () => cSse.mcpRequest({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      /invalid or mismatched response/i,
+      'JSON-RPC hybrid method+result/error SSE frame must be rejected',
+    );
+  }
+
+  // 3) decodeMppReceipt validates 0x-hex signature for payload.type === 'transaction' and 0x+64 hex for 'hash'
+  const txHash = '0x' + 'a'.repeat(64);
+  const cid = 'challengeId1234567890abcdef';
+  const mppReceiptHdr = toBase64Url({ method: 'tempo', reference: txHash, status: 'success', challengeId: cid });
+  const makeResp = () => Response.json({ company: 'AMD' }, { headers: { 'payment-receipt': mppReceiptHdr } });
+
+  for (const badSig of ['', '   ', 'not-hex', '76aa', '0x', '0x123', '0xzzzz', ' 0x76aa', '0x76aa ']) {
+    const badCred = 'Payment ' + toBase64Url({
+      challenge: { id: cid, method: 'tempo', intent: 'charge' },
+      payload: { type: 'transaction', signature: badSig },
+    });
+    const pr = paymentResult(makeResp(), { company: 'AMD' }, badCred, 'mpp');
+    assert.equal(pr.status, 'unknown', `Non-0x-hex transaction signature must fail closed: ${JSON.stringify(badSig)}`);
+  }
+  const goodTxCred = 'Payment ' + toBase64Url({
+    challenge: { id: cid, method: 'tempo', intent: 'charge' },
+    payload: { type: 'transaction', signature: '0x76aa01ff' },
+  });
+  assert.equal(paymentResult(makeResp(), { company: 'AMD' }, goodTxCred, 'mpp').status, 'gateway_reported');
+
+  const badHashCred = 'Payment ' + toBase64Url({
+    challenge: { id: cid, method: 'tempo', intent: 'charge' },
+    payload: { type: 'hash', hash: '0x' + 'a'.repeat(63) },
+  });
+  assert.equal(paymentResult(makeResp(), { company: 'AMD' }, badHashCred, 'mpp').status, 'unknown');
 });

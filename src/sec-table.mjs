@@ -61,6 +61,7 @@ export function prepareSecTable(record) {
     if (link.date !== t.filing_date || link.form !== form || link.rows.has(t.filing_row)) invalid();
     if (t.filing_row != null) link.rows.add(t.filing_row);
     links.set(match[3],link);
+    if (links.size > parsed) invalid();
     const price = t.transaction_price_per_share, usd = t.transaction_value_usd;
     const priced = t.table === 'non_derivative' && ['P','S'].includes(t.transaction_code);
     if (number(t.transaction_shares) === 0 || (price === null) !== (usd === null) ||

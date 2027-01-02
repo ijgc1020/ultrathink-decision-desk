@@ -3,6 +3,7 @@ import { checkResponse } from './receipt.mjs';
 import { parseResultJson } from './result-json.mjs';
 import { isValidBase64UrlToken, paymentResult, readQuote, unknownPayment } from './payment.mjs';
 import { listActors } from './actors.mjs';
+import { BoundedSelfHealingCache, sha256Hex } from './cache-envelope.mjs';
 import { abortError, createAbortScope, fetchBoundedText, fetchStrict, normalizeBaseUrl, raceWithSignal, readBoundedText, validateAbortSignal } from './http.mjs';
 
 export const CLIENT_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -88,7 +89,7 @@ function parseIPv6(raw) {
   return out;
 }
 
-function isForbiddenHost(hostname) {
+export function isForbiddenHost(hostname) {
   if (typeof hostname !== 'string' || !hostname) return true;
   const raw = hostname.toLowerCase();
   if (raw.includes('..')) return true;
@@ -97,37 +98,19 @@ function isForbiddenHost(hostname) {
   if (h.startsWith('[') && h.endsWith(']')) {
     const g = parseIPv6(h.slice(1, -1));
     if (!g) return true;
-    const prefixZero = (n) => g.slice(0, n).every(x => x === 0);
-    if (prefixZero(8)) return true; // ::
-    if (prefixZero(7) && g[7] === 1) return true; // ::1
-    if ((g[0] & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
-    if ((g[0] & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
-    if ((g[0] & 0xffc0) === 0xfec0) return true; // deprecated site-local
-    if ((g[0] & 0xff00) === 0xff00) return true; // multicast
-    if (prefixZero(6)) return true; // ::/96 deprecated IPv4-compatible / loopback
-    if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true; // discard 100::/64
-    if (g[0] === 0x2001 && ((g[1] & 0xfe00) === 0x0000 || g[1] === 0x0db8)) return true; // IETF Protocol Assignments 2001::/23 (incl. Teredo, benchmark, ORCHID) & doc 2001:db8::/32
-    if (g[0] === 0x3fff && (g[1] & 0xf000) === 0x0000) return true; // RFC 9637 documentation 3fff::/20
-    if (g[0] === 0x5f00) return true; // RFC 9602 SRv6 SIDs 5f00::/16
-    if (prefixZero(5) && g[5] === 0xffff) {
-      return isForbiddenIPv4(g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff);
-    }
-    if (prefixZero(4) && g[4] === 0xffff && g[5] === 0) {
-      return isForbiddenIPv4(g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff);
-    }
-    if (g[0] === 0x0064 && g[1] === 0xff9b) {
-      if (g[2] === 1) return true; // RFC 8215 local-use NAT64 64:ff9b:1::/48
-      return isForbiddenIPv4(g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff);
-    }
-    if (g[0] === 0x2002) {
-      return isForbiddenIPv4(g[1] >> 8, g[1] & 0xff, g[2] >> 8, g[2] & 0xff);
-    }
+    // Strict RFC 4291 / IANA 2000::/3 global-unicast allowlist minus IANA special-purpose blocks
+    // (2001::/23, 2001:db8::/32, 2002::/16, 3fff::/20). Blocks all unallocated, reserved,
+    // loopback, link-local, ULA, multicast, NAT64 (64:ff9b::), IPv4-mapped/translated, and SRv6 ranges.
+    if ((g[0] & 0xe000) !== 0x2000) return true;
+    if (g[0] === 0x2001 && ((g[1] & 0xfe00) === 0x0000 || g[1] === 0x0db8)) return true;
+    if (g[0] === 0x2002) return true;
+    if (g[0] === 0x3fff && (g[1] & 0xf000) === 0x0000) return true;
     return false;
   }
-  if (h === 'localhost' || h === 'metadata.google.internal' || h === 'metadata.goog' || h === 'metadata.azure.com' ||
+  if (h === 'localhost' || h === 'localdomain' || h === 'metadata.google.internal' || h === 'metadata.goog' || h === 'metadata.azure.com' ||
       h === 'localtest.me' || h === 'lvh.me' || h === 'vcap.me' ||
       h === 'traefik.me' || h === 'localho.st' || h === 'rbndr.us' ||
-      h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.lan') ||
+      h.endsWith('.localhost') || h.endsWith('.localdomain') || h.endsWith('.local') || h.endsWith('.lan') ||
       h.endsWith('.internal') || h.endsWith('.intranet') || h.endsWith('.corp') ||
       h.endsWith('.arpa') || h.endsWith('.metadata.goog') ||
       h.endsWith('.nip.io') || h.endsWith('.sslip.io') || h.endsWith('.xip.io') ||
@@ -233,8 +216,13 @@ export function isJsonRpcResponseFrame(msg) {
   return typeof msg.id === 'string' || Number.isSafeInteger(msg.id) || (hasError && msg.id === null);
 }
 
+const MAX_SSE_EVENTS = 4096;
+
 function parseSseJsonRpc(text, expectedId) {
   const blocks = text.split(/\r\n\r\n|\n\n|\r\r/);
+  if (blocks.length > MAX_SSE_EVENTS) {
+    throw new Error('MCP gateway returned too many SSE events.');
+  }
   const messages = [];
   for (const block of blocks) {
     if (!block.trim()) continue;
@@ -377,7 +365,7 @@ function describeRequest(path, params) {
   return {method:'GET', path, params:safe, ...(withheld.length ? {withheld} : {})};
 }
 
-function safeSite(value) {
+export function safeSite(value) {
   const raw = requiredText(value, 'website URL');
   if (raw.includes('\\')) {
     throw new TypeError('Provide a public HTTP or HTTPS website URL without user information or private hosts.');
@@ -404,6 +392,11 @@ function guardedText(text, headers) {
 
 const MAX_RETRY_AFTER_MS = 10_000;
 const MAX_BACKOFF_MS = 2000;
+const MAX_RETRY_BUDGET_MS = 15_000;
+const MAX_RETRIES_CAP = 3;
+const MAX_TOOLS_COUNT = 1024;
+const validToolsList = tools => Array.isArray(tools) && tools.length <= MAX_TOOLS_COUNT &&
+  tools.every(tool => tool && typeof tool === 'object' && typeof tool.name === 'string' && tool.name.trim());
 const HTTP_MONTHS = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
 const IMF_FIXDATE_RE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
 const RFC850_DATE_RE = /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
@@ -422,9 +415,9 @@ export function parseRetryAfterMs(headerValue, nowMs = Date.now()) {
   if (typeof headerValue !== 'string') return null;
   const trimmed = headerValue.trim();
   if (!trimmed) return null;
-  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+  if (/^\d+$/.test(trimmed)) {
     const sec = Number(trimmed);
-    return Number.isFinite(sec) ? Math.min(MAX_RETRY_AFTER_MS, Math.round(sec * 1000)) : MAX_RETRY_AFTER_MS;
+    return Number.isFinite(sec) ? Math.min(MAX_RETRY_AFTER_MS, sec * 1000) : MAX_RETRY_AFTER_MS;
   }
   if (!Number.isFinite(nowMs)) return null;
   let at = null;
@@ -454,8 +447,33 @@ export function parseRetryAfterMs(headerValue, nowMs = Date.now()) {
   return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, at - nowMs));
 }
 
-function jitteredBackoffMs(attempt) {
-  return Math.floor(Math.random() * Math.min(MAX_BACKOFF_MS, 150 * (2 ** attempt)));
+export function jitteredBackoffMs(attempt, randomFn = Math.random) {
+  const safeAttempt = Number.isInteger(attempt) && attempt >= 0 ? Math.min(attempt, 10) : 0;
+  const cap = Math.min(MAX_BACKOFF_MS, 150 * (2 ** safeAttempt));
+  const raw = typeof randomFn === 'function' ? Number(randomFn()) : Math.random();
+  const unit = Number.isFinite(raw) ? Math.min(1 - Number.EPSILON, Math.max(0, raw)) : 0;
+  return Math.floor(unit * cap);
+}
+
+function validateTimeoutMs(value) {
+  if (!Number.isInteger(value) || value <= 0 || value > 2147483647) {
+    throw new RangeError('timeoutMs must be a positive integer up to 2147483647.');
+  }
+  return value;
+}
+
+function validateMaxRetries(value) {
+  if (!Number.isInteger(value) || value < 0 || value > MAX_RETRIES_CAP) {
+    throw new RangeError('maxRetries must be an integer between 0 and 3.');
+  }
+  return value;
+}
+
+function validateCacheTtlMs(value, label) {
+  if (!Number.isInteger(value) || value < 0 || value > 86_400_000) {
+    throw new RangeError(`${label} must be an integer between 0 and 86400000.`);
+  }
+  return value;
 }
 
 function sleepAbortable(ms, signal) {
@@ -471,8 +489,13 @@ export class UltrathinkClient {
   #signatureUsed = false;
   #paymentAuthUsed = false;
   #rpcSeq = 0;
-  #actorsCache = { entry: null, inFlight: null };
-  #toolsCache = { entry: null, inFlight: null };
+  #actorsCache = { entry: null, inFlight: null, hits: 0, heals: 0 };
+  #toolsCache = new BoundedSelfHealingCache({
+    namespace: 'mcp-tools',
+    maxEntries: 8,
+    validatePayload: validToolsList,
+  });
+  #toolsInFlight = null;
 
   constructor(options = {}) {
     const opts = normalizeOptionsObject(options, 'Provide client options as an object.');
@@ -560,9 +583,12 @@ export class UltrathinkClient {
     const signature = headers['payment-signature'];
     const paymentAuth = headers['authorization'];
     const paid = Boolean(signature || paymentAuth);
-    const scope = createAbortScope(this.timeoutMs, extSignal);
-    const deadline = Date.now() + this.timeoutMs;
-    const retries = paid ? 0 : this.maxRetries;
+    const timeoutMs = validateTimeoutMs(this.timeoutMs);
+    const maxRetries = validateMaxRetries(this.maxRetries);
+    const scope = createAbortScope(timeoutMs, extSignal);
+    const deadline = Date.now() + timeoutMs;
+    const retries = paid ? 0 : maxRetries;
+    let retryBudgetSpentMs = 0;
     const t0 = performance.now();
     try {
       let res, text;
@@ -571,10 +597,12 @@ export class UltrathinkClient {
           res = await fetchStrict(this.fetchImpl, url, { headers, signal: scope.signal });
           if (attempt < retries && (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504)) {
             const remaining = Math.max(0, deadline - Date.now());
+            const budgetLeft = Math.max(0, MAX_RETRY_BUDGET_MS - retryBudgetSpentMs);
             const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'));
             const delay = retryAfterMs !== null ? retryAfterMs : jitteredBackoffMs(attempt);
-            if (delay < remaining - 20) {
+            if (delay < remaining - 20 && delay <= budgetLeft) {
               await res.body?.cancel?.().catch(() => {});
+              retryBudgetSpentMs += delay;
               await sleepAbortable(delay, scope.signal);
               if (scope.signal.aborted) {
                 throw extSignal?.aborted ? abortError('Gateway request aborted.') : new Error('Gateway request timed out.');
@@ -585,11 +613,14 @@ export class UltrathinkClient {
           text = await readBoundedText(res);
           break;
         } catch (err) {
-          if (err?.code === 'RESPONSE_TOO_LARGE' || err?.code === 'REDIRECT_BLOCKED') throw err;
+          if (err?.code === 'RESPONSE_TOO_LARGE' || err?.code === 'REDIRECT_BLOCKED' || err?.code === 'INVALID_CONTENT_LENGTH') throw err;
           if (extSignal?.aborted) throw abortError('Gateway request aborted.');
           const remaining = Math.max(0, deadline - Date.now());
-          if (attempt < retries && !scope.signal.aborted && remaining > 20) {
-            await sleepAbortable(Math.min(jitteredBackoffMs(attempt), remaining), scope.signal);
+          const budgetLeft = Math.max(0, MAX_RETRY_BUDGET_MS - retryBudgetSpentMs);
+          if (attempt < retries && !scope.signal.aborted && remaining > 20 && budgetLeft > 0) {
+            const waitMs = Math.min(jitteredBackoffMs(attempt), remaining - 20, budgetLeft);
+            retryBudgetSpentMs += waitMs;
+            await sleepAbortable(waitMs, scope.signal);
             if (extSignal?.aborted) throw abortError('Gateway request aborted.');
             if (!scope.signal.aborted) continue;
           }
@@ -803,8 +834,9 @@ export class UltrathinkClient {
     const extSignal = validateAbortSignal(opts.signal);
     const baseUrl = normalizeBaseUrl(this.baseUrl);
     const userAgent = requiredText(this.userAgent, 'userAgent');
+    const timeoutMs = validateTimeoutMs(this.timeoutMs);
     if (extSignal?.aborted) throw abortError('MCP server card request aborted.');
-    const scope = createAbortScope(this.timeoutMs, extSignal);
+    const scope = createAbortScope(timeoutMs, extSignal);
     try {
       let res, text;
       try {
@@ -816,6 +848,7 @@ export class UltrathinkClient {
       } catch (err) {
         if (err?.code === 'RESPONSE_TOO_LARGE') throw new Error('MCP server card exceeded maximum size limit.');
         if (err?.code === 'REDIRECT_BLOCKED') throw new Error('MCP server card redirect blocked.');
+        if (err?.code === 'INVALID_CONTENT_LENGTH') throw err;
         if (extSignal?.aborted) throw abortError('MCP server card request aborted.');
         throw new Error('MCP server card request failed or timed out.');
       }
@@ -839,8 +872,9 @@ export class UltrathinkClient {
     const extSignal = validateAbortSignal(opts.signal);
     const baseUrl = normalizeBaseUrl(this.baseUrl);
     const endpointUrl = mcpEndpointUrl(baseUrl, this.toolset);
+    const timeoutMs = validateTimeoutMs(this.timeoutMs);
     if (extSignal?.aborted) throw abortError('MCP request aborted.');
-    const scope = createAbortScope(this.timeoutMs, extSignal);
+    const scope = createAbortScope(timeoutMs, extSignal);
     try {
       const headers = this._headers({
         accept: 'application/json, text/event-stream',
@@ -855,6 +889,7 @@ export class UltrathinkClient {
       } catch (err) {
         if (err?.code === 'RESPONSE_TOO_LARGE') throw new Error('MCP response exceeded maximum size limit.');
         if (err?.code === 'REDIRECT_BLOCKED') throw new Error('MCP redirect blocked.');
+        if (err?.code === 'INVALID_CONTENT_LENGTH') throw err;
         if (extSignal?.aborted) throw abortError('MCP request aborted.');
         throw new Error('MCP request failed or timed out.');
       }
@@ -873,6 +908,7 @@ export class UltrathinkClient {
         catch { throw new Error('MCP gateway returned an empty or invalid JSON response.'); }
       }
       if (!message || message.jsonrpc !== '2.0' || (payload?.id !== undefined && message.id !== payload.id) ||
+          Object.hasOwn(message, 'method') ||
           Object.hasOwn(message, 'result') === Object.hasOwn(message, 'error') ||
           ('error' in message && (!Number.isInteger(message.error?.code) || typeof message.error?.message !== 'string'))) {
         throw new Error('MCP gateway returned an invalid or mismatched response.');
@@ -887,7 +923,7 @@ export class UltrathinkClient {
     const opts = normalizeOptionsObject(options, 'Provide listTools options as an object.');
     const extSignal = validateAbortSignal(opts.signal);
     if (extSignal?.aborted) throw abortError('MCP request aborted.');
-    const ttl = this.toolsCacheTtlMs;
+    const ttl = validateCacheTtlMs(this.toolsCacheTtlMs, 'toolsCacheTtlMs');
     if (ttl > 0) {
       const baseUrl = normalizeBaseUrl(this.baseUrl);
       const endpointUrl = mcpEndpointUrl(baseUrl, this.toolset);
@@ -895,12 +931,16 @@ export class UltrathinkClient {
       if (apiKey && new URL(baseUrl).protocol !== 'https:') {
         throw new Error('Configure an HTTPS gateway before sending authorization.');
       }
-      const hit = this.#toolsCache.entry;
-      if (hit && hit.expMs > Date.now() && hit.endpointUrl === endpointUrl && hit.apiKey === apiKey && hit.fetchImpl === this.fetchImpl) {
-        return structuredClone(hit.tools);
+      // Hash credentials into key material so plaintext API keys never live inside cache entries.
+      const keyMaterial = endpointUrl + '\0' + sha256Hex(apiKey);
+      const cached = this.#toolsCache.get(keyMaterial, {
+        matchMeta: (meta) => meta?.fetchImpl === this.fetchImpl,
+      });
+      if (cached.hit) {
+        return structuredClone(cached.payload);
       }
-      const pending = this.#toolsCache.inFlight;
-      if (pending && pending.endpointUrl === endpointUrl && pending.apiKey === apiKey && pending.fetchImpl === this.fetchImpl) {
+      const pending = this.#toolsInFlight;
+      if (pending && pending.keyMaterial === keyMaterial && pending.fetchImpl === this.fetchImpl) {
         return structuredClone(await raceWithSignal(pending.promise, extSignal, 'MCP request aborted.'));
       }
       const fetchTools = async (sig) => {
@@ -908,34 +948,32 @@ export class UltrathinkClient {
           { jsonrpc: '2.0', id: ++this.#rpcSeq, method: 'tools/list', params: {} },
           sig ? { signal: sig } : {},
         );
-        if (!Array.isArray(resp?.result?.tools) ||
-            resp.result.tools.some(tool => typeof tool?.name !== 'string' || !tool.name.trim())) {
+        if (!validToolsList(resp?.result?.tools)) {
           throw new Error('MCP tool discovery failed.');
         }
         return resp.result.tools;
       };
       if (extSignal) {
         const tools = await fetchTools(extSignal);
-        this.#toolsCache.entry = { endpointUrl, apiKey, fetchImpl: this.fetchImpl, expMs: Date.now() + ttl, tools };
+        this.#toolsCache.set(keyMaterial, tools, ttl, { meta: { fetchImpl: this.fetchImpl } });
         return structuredClone(tools);
       }
       const run = fetchTools(null);
-      const task = { endpointUrl, apiKey, fetchImpl: this.fetchImpl, promise: run };
-      this.#toolsCache.inFlight = task;
+      const task = { keyMaterial, fetchImpl: this.fetchImpl, promise: run };
+      this.#toolsInFlight = task;
       try {
         const tools = await run;
-        this.#toolsCache.entry = { endpointUrl, apiKey, fetchImpl: this.fetchImpl, expMs: Date.now() + ttl, tools };
+        this.#toolsCache.set(keyMaterial, tools, ttl, { meta: { fetchImpl: this.fetchImpl } });
         return structuredClone(tools);
       } finally {
-        if (this.#toolsCache.inFlight === task) this.#toolsCache.inFlight = null;
+        if (this.#toolsInFlight === task) this.#toolsInFlight = null;
       }
     }
     const resp = await this.mcpRequest(
       { jsonrpc: '2.0', id: ++this.#rpcSeq, method: 'tools/list', params: {} },
       extSignal ? { signal: extSignal } : {},
     );
-    if (!Array.isArray(resp?.result?.tools) ||
-        resp.result.tools.some(tool => typeof tool?.name !== 'string' || !tool.name.trim())) {
+    if (!validToolsList(resp?.result?.tools)) {
       throw new Error('MCP tool discovery failed.');
     }
     return resp.result.tools;

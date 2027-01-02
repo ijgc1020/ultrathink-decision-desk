@@ -1,6 +1,9 @@
 import { abortError, createAbortScope, fetchBoundedText, normalizeBaseUrl, raceWithSignal, validateAbortSignal } from './http.mjs';
+import { sealCacheEnvelope, sha256Hex, verifyCacheEnvelope } from './cache-envelope.mjs';
 
 const owner = 'ultrathink-labs';
+const MAX_ACTORS_COUNT = 2000;
+const MAX_ACTOR_QUERY_LENGTH = 4096;
 function hasControlOrBidi(str) {
   for (let i = 0; i < str.length; i++) {
     const c = str.charCodeAt(i);
@@ -41,7 +44,7 @@ function validDirectory(doc) {
     doc.self === 'https://api.eurocompliancestudio.com/actors.json' &&
     text(doc.pricing) && text(doc.as_of) && /^\d{4}-\d{2}-\d{2}$/.test(doc.as_of) &&
     new Date(doc.as_of).toISOString().slice(0, 10) === doc.as_of &&
-    Array.isArray(doc.actors) && doc.actors.length > 0 && doc.actors.every(validActor) &&
+    Array.isArray(doc.actors) && doc.actors.length > 0 && doc.actors.length <= MAX_ACTORS_COUNT && doc.actors.every(validActor) &&
     doc.count === doc.actors.length &&
     new Set(doc.actors.map(a => a.slug)).size === doc.actors.length;
 }
@@ -101,10 +104,63 @@ async function fetchDirectory(baseUrl, fetchImpl, timeoutMs, extSignal = null) {
   }
 }
 
+function isIntactActorsCacheEntry(hit, origin, fetchImpl, nowMs) {
+  if (!hit || typeof hit !== 'object' || hit.baseUrl !== origin || hit.fetchImpl !== fetchImpl) {
+    return { status: 'miss' };
+  }
+  const ver = verifyCacheEnvelope(hit.envelope, {
+    namespace: 'actors-directory',
+    keyMaterial: origin,
+    nowMs,
+    validatePayload: validDirectory,
+  });
+  if (!ver.ok) {
+    return { status: ver.corrupt ? 'corrupt' : 'expired', reason: ver.reason };
+  }
+  try {
+    const liveDocSha = sha256Hex(JSON.stringify(hit.doc));
+    if (liveDocSha !== ver.payloadSha256) {
+      return { status: 'corrupt', reason: 'live_doc_digest_drift' };
+    }
+    if (!Array.isArray(hit.indexed) || hit.indexed.length !== hit.doc.actors.length ||
+        hit.indexed.some((entry, idx) => !entry || entry.actor !== hit.doc.actors[idx] ||
+          !Array.isArray(entry.terms) || !(entry.termSet instanceof Set))) {
+      return { status: 'corrupt', reason: 'live_index_drift' };
+    }
+  } catch {
+    return { status: 'corrupt', reason: 'live_doc_unserializable' };
+  }
+  return { status: 'hit' };
+}
+
+function sealActorsCacheEntry(origin, fetchImpl, loaded, ttl) {
+  const docSnapshot = structuredClone(loaded.doc);
+  const envelope = sealCacheEnvelope({
+    namespace: 'actors-directory',
+    keyMaterial: origin,
+    payload: docSnapshot,
+    ttlMs: ttl,
+  });
+  return {
+    baseUrl: origin,
+    fetchImpl,
+    expMs: envelope.expMs,
+    envelope,
+    doc: docSnapshot,
+    indexed: buildIndex(docSnapshot),
+  };
+}
+
 // Fetch only the publisher's complete index. No search data or Desk authorization
 // belongs in this request. Links in the response are for inspection only.
 export async function listActors({ baseUrl, fetchImpl, timeoutMs, actorsCacheTtlMs = 0 }, query, cacheState = null, options = {}) {
   if (typeof query !== 'string') throw new TypeError('Use text to search the Actor directory.');
+  if (query.length > MAX_ACTOR_QUERY_LENGTH) {
+    throw new RangeError(`Actor search query must be at most ${MAX_ACTOR_QUERY_LENGTH} characters.`);
+  }
+  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2147483647) {
+    throw new RangeError('timeoutMs must be a positive integer up to 2147483647.');
+  }
   const opts = options ?? {};
   if (typeof opts !== 'object' || Array.isArray(opts)) {
     throw new TypeError('Provide listActors options as an object.');
@@ -119,12 +175,23 @@ export async function listActors({ baseUrl, fetchImpl, timeoutMs, actorsCacheTtl
   } catch {
     throw new Error('Could not verify the Actor directory. Check your gateway and try again.');
   }
-  const ttl = Number.isInteger(actorsCacheTtlMs) && actorsCacheTtlMs > 0 ? actorsCacheTtlMs : 0;
+  const ttl = Number.isInteger(actorsCacheTtlMs) && actorsCacheTtlMs > 0 ? Math.min(actorsCacheTtlMs, 86_400_000) : 0;
   if (ttl > 0 && cacheState) {
     const now = Date.now();
     const hit = cacheState.entry;
-    if (hit && hit.baseUrl === origin && hit.fetchImpl === fetchImpl && hit.expMs > now) {
-      return filterActors(hit.doc, hit.indexed, query, words, true);
+    if (hit) {
+      const check = isIntactActorsCacheEntry(hit, origin, fetchImpl, now);
+      if (check.status === 'hit') {
+        cacheState.hits = (cacheState.hits || 0) + 1;
+        return filterActors(hit.doc, hit.indexed, query, words, true);
+      }
+      if (check.status === 'corrupt') {
+        // Blood deterministic self-healing: evict corrupted/drifted entry and refetch fresh verified catalog.
+        cacheState.entry = null;
+        cacheState.heals = (cacheState.heals || 0) + 1;
+      } else if (check.status === 'expired') {
+        cacheState.entry = null;
+      }
     }
     const pending = cacheState.inFlight;
     if (pending && pending.baseUrl === origin && pending.fetchImpl === fetchImpl) {
@@ -133,15 +200,17 @@ export async function listActors({ baseUrl, fetchImpl, timeoutMs, actorsCacheTtl
     }
     if (extSignal) {
       const loaded = await fetchDirectory(origin, fetchImpl, timeoutMs, extSignal);
-      cacheState.entry = { baseUrl: origin, fetchImpl, expMs: Date.now() + ttl, ...loaded };
-      return filterActors(loaded.doc, loaded.indexed, query, words, true);
+      const sealed = sealActorsCacheEntry(origin, fetchImpl, loaded, ttl);
+      cacheState.entry = sealed;
+      return filterActors(sealed.doc, sealed.indexed, query, words, true);
     }
     const task = { baseUrl: origin, fetchImpl, promise: fetchDirectory(origin, fetchImpl, timeoutMs, null) };
     cacheState.inFlight = task;
     try {
       const loaded = await task.promise;
-      cacheState.entry = { baseUrl: origin, fetchImpl, expMs: Date.now() + ttl, ...loaded };
-      return filterActors(loaded.doc, loaded.indexed, query, words, true);
+      const sealed = sealActorsCacheEntry(origin, fetchImpl, loaded, ttl);
+      cacheState.entry = sealed;
+      return filterActors(sealed.doc, sealed.indexed, query, words, true);
     } finally {
       if (cacheState.inFlight === task) cacheState.inFlight = null;
     }

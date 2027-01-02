@@ -526,11 +526,12 @@ function decodeMppReceipt(response, credential) {
     }
     if (!cred.payload || typeof cred.payload !== 'object' || Array.isArray(cred.payload)) return unknownPayment();
     if (cred.payload.type === 'hash') {
-      if (typeof cred.payload.hash !== 'string' || cred.payload.hash.toLowerCase() !== ref.toLowerCase()) {
+      if (typeof cred.payload.hash !== 'string' || !/^0x[0-9a-f]{64}$/i.test(cred.payload.hash) ||
+          cred.payload.hash.toLowerCase() !== ref.toLowerCase()) {
         return unknownPayment();
       }
     } else if (cred.payload.type === 'transaction') {
-      if (typeof cred.payload.signature !== 'string' || !cred.payload.signature.trim()) {
+      if (typeof cred.payload.signature !== 'string' || !/^0x(?:[0-9a-f]{2})+$/i.test(cred.payload.signature)) {
         return unknownPayment();
       }
     } else {
